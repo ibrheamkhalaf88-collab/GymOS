@@ -183,7 +183,9 @@ test("app.js: install flow checks permission, reports progress and falls back to
   assert.match(appJs, /addListener\("installResult"/);
   // No native plugin (old build) must never claim it can install silently.
   assert.match(appJs, /plugins\.AutoUpdater \|\| null/);
-  assert.match(appJs, /pickApkAsset\(release\) \|\| RELEASES_PAGE/);
+  assert.match(appJs, /autoDownloadAndInstall\(apk \|\| RELEASES_PAGE\)/);
+  // An update screen that replaces the page would lock the gym out of its app.
+  assert.doesNotMatch(appJs, /document\.body\.innerHTML = /);
 });
 
 test("app.js: profile exposes a manual 'check for updates' control", () => {
@@ -208,7 +210,7 @@ test("MainActivity.java: registers AutoUpdaterPlugin before super.onCreate()", (
 
 test("AutoUpdaterPlugin.java: exposes the plugin contract the web layer calls", () => {
   assert.match(autoUpdaterJava, /@CapacitorPlugin\(name = "AutoUpdater"\)/);
-  for (const method of ["checkInstallPermission", "openInstallSettings", "downloadAndInstall"]) {
+  for (const method of ["checkInstallPermission", "openInstallSettings", "downloadAndInstall", "prepareUpdate", "preparedUpdate", "installUpdate", "installSilently"]) {
     assert.match(autoUpdaterJava, new RegExp(`public void ${method}\\(PluginCall call\\)`));
   }
   assert.match(autoUpdaterJava, /notifyListeners\("downloadProgress"/);
@@ -226,6 +228,8 @@ test("AutoUpdaterPlugin.java: exposes the plugin contract the web layer calls", 
 
 test("AndroidManifest.xml: declares install permission and the FileProvider authority", () => {
   assert.match(androidManifest, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
+  assert.match(androidManifest, /android\.permission\.UPDATE_PACKAGES_WITHOUT_USER_ACTION/);
+  assert.match(autoUpdaterJava, /setRequireUserAction\(PackageInstaller\.SessionParams\.USER_ACTION_NOT_REQUIRED\)/);
   assert.match(filePathsXml, /external-files-path/);
   assert.match(autoUpdaterJava, /getPackageName\(\) \+ "\.fileprovider"/);
 });

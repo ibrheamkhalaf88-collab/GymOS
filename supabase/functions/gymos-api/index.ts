@@ -486,7 +486,7 @@ function toClientRecord(r: any) {
 }
 
 // ---------- multi-device gym data merge ----------
-const GYM_COLLECTIONS = ["members", "devices", "trainers", "ledger"];
+const GYM_COLLECTIONS = ["members", "devices", "trainers", "ledger", "bills", "settings"];
 const tsOf = (it: any): number => Number(it?.updatedAt) || Number(it?.createdAt) || 0;
 
 function mergeGymData(existing: any, incoming: any): any {
@@ -526,6 +526,71 @@ function mergeGymData(existing: any, incoming: any): any {
   }
   out._tombstones = tomb;
   return out;
+}
+
+/* Merge `incoming` into the gym's cloud row. Compare-and-swap on saved_at: two
+   devices saving together used to read the same row and the second write dropped
+   the first one's changes. A failed read throws, because merging into "nothing"
+   would overwrite the gym. Returns null when it kept losing the race. */
+async function saveGymData(code: unknown, deviceId: string, incoming: any): Promise<any> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const cur = must(await sb.from("gyms").select("data,saved_at").eq("code", code).eq("device_id", deviceId).maybeSingle());
+    const merged = mergeGymData(cur?.data || {}, incoming);
+    const saved_at = iso(Date.now());
+    if (!cur) {
+      const { error } = await sb.from("gyms").insert({ code, device_id: deviceId, data: merged, saved_at });
+      if (!error) return merged;
+      if (error.code !== "23505") throw error;   // else another device created the row first → merge into it
+      continue;
+    }
+    const q = sb.from("gyms").update({ data: merged, saved_at }).eq("code", code).eq("device_id", deviceId);
+    const hit = must(await (cur.saved_at ? q.eq("saved_at", cur.saved_at) : q.is("saved_at", null)).select("code"));
+    if (hit?.length) return merged;
+  }
+  return null;
+}
+
+// ---------- trainers' page (trainer.html) ----------
+// A trainer opens a personal link instead of signing in. The link holds a token
+// for that one trainer: it names the gym in `gym`, never in `code`, so no other
+// route takes it for the owner. It stops working when the owner turns the page
+// off, renews the trainer's link (portalKey) or deletes the trainer.
+const TRAINER_PLANS = ["half", "regular", "pro"];
+const gymSetting = (data: any, id: string) => (data?.settings || []).find((s: any) => s?.id === id)?.value;
+const isTrainer = (t: any, id: unknown) => !!t && t.id === id && typeof t.portalKey === "string" && t.portalKey.length >= 16;
+
+async function trainerAccess(req: Request): Promise<{ error?: string; status?: number; code?: string; trainer?: any; data?: any }> {
+  const p = verifyJwt(req.headers.get("authorization") || "");
+  if (!p || typeof p.trainer !== "string" || !p.gym) return { error: "UNAUTHORIZED", status: 401 };
+  const code = String(p.gym);
+  const flags = await codeFlags({ code });
+  if (flags.revoked || flags.suspended || flags.expired || !flags.data || !flags.sync) return { error: "GYM_INACTIVE", status: 403 };
+  const g = must(await sb.from("gyms").select("data").eq("code", code).eq("device_id", "").maybeSingle());
+  const trainer = (g?.data?.trainers || []).find((t: any) => isTrainer(t, p.trainer));
+  if (gymSetting(g?.data, "trainerPortal") !== true || !trainer || !safeEqual(trainer.portalKey, String(p.key || ""))) {
+    return { error: "LINK_DISABLED", status: 403 };
+  }
+  return { code, trainer, data: g.data };
+}
+
+/* What one trainer may see: their own members whose subscription ended or is
+   frozen, and how many they registered. No money, no other trainer's members. */
+function trainerView(data: any, trainer: any) {
+  const now = Date.now();
+  const own = (data.members || []).filter((m: any) => m?.trainerId === trainer.id);
+  const pick = (m: any) => ({ id: m.id, name: m.name, phone: m.phone || "", plan: m.plan, expiresAt: m.expiresAt, remainingDays: m.remainingDays ?? null });
+  const monthStart = new Date(now); monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
+  const newest = [...own].sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+  return {
+    gym: String(gymSetting(data, "gymName") || ""),
+    trainer: trainer.name,
+    prices: gymSetting(data, "prices") || {},
+    ended: own.filter((m: any) => m.status !== "frozen" && m.expiresAt < now).sort((a: any, b: any) => b.expiresAt - a.expiresAt).map(pick),
+    frozen: own.filter((m: any) => m.status === "frozen").map(pick),
+    registeredTotal: own.length,
+    registeredMonth: own.filter((m: any) => (m.createdAt || 0) >= monthStart.getTime()).length,
+    latest: newest.slice(0, 20).map((m: any) => ({ id: m.id, name: m.name, createdAt: m.createdAt })),
+  };
 }
 
 // ---------- bounded, self-sweeping rate limiters ----------
@@ -603,6 +668,9 @@ const clearCode = (code: string) => actLimiter.clear(code);
 // deviceId check — this cap just blunts brute-force noise on the endpoint.
 const refreshLimiter = limiter(30, LOCK_MS);
 
+// Trainers' page: enough for a busy sign-up day, not for flooding a gym.
+const trainerLimiter = limiter(60, LOCK_MS);
+
 // Public contact form: one visitor cannot flood the admin inbox.
 const contactLimiter = limiter(5, 60 * 60 * 1000, 2000);
 
@@ -659,8 +727,8 @@ function json(data: unknown, status = 200, origin?: string | null, extraHeaders?
 }
 
 function authJwt(req: Request): Record<string, unknown> | null {
-  const h = req.headers.get("authorization") || "";
-  return verifyJwt(h);
+  const p = verifyJwt(req.headers.get("authorization") || "");
+  return p && !p.trainer ? p : null; // a trainer's link is never the owner's session
 }
 function authAdmin(req: Request): boolean {
   const p = authJwt(req);
@@ -786,6 +854,18 @@ async function runUserOp(userId, body, req, origin) {
         const before = accountStatusOf(primary, existing.user_metadata || {}, { appSuspended: !!existing.app_metadata?.suspended });
         let after: any = before;
         let action = op;
+        // A dated window on an account with no plan, or a lifetime one, has to
+        // name a dated plan too: with "none"/"lifetime" left in place the days
+        // were saved but the customer's access did not change.
+        const datedPlan = (rec: any) => (rec && (rec.tier === "lifetime" || Number(rec.days) <= 0) ? { tier: "monthly" } : {});
+        const datedMeta = (endMs: number) => {
+          const meta = { ...(existing.user_metadata || {}) };
+          if (!["trial", "monthly", "yearly"].includes(metaTier(meta))) {
+            meta.subscription = "monthly"; meta.subTier = "monthly"; meta.subStart = iso(Date.now());
+          }
+          meta.subEnd = iso(endMs);
+          return meta;
+        };
 
         if (op === "suspend") {
           const meta = { ...existing.app_metadata, suspended: true };
@@ -841,29 +921,26 @@ async function runUserOp(userId, body, req, origin) {
             const end = expiryMs(primary);
             const base = (end != null && end > Date.now()) ? end : Date.now();
             const newEnd = base + n * DAY_MS;
-            await saveCode(codeWindowPatch(primary, newEnd));
+            await saveCode({ ...codeWindowPatch(primary, newEnd), ...datedPlan(primary) });
           }
-          const meta = { ...(existing.user_metadata || {}) };
+          const meta = existing.user_metadata || {};
           const curEnd = parseWhen(meta.subEnd);
           const fake = curEnd != null && (meta.subTier === "lifetime" || (curEnd - (parseWhen(meta.subStart) ?? Date.now())) > LIFETIME_MIN_MS);
           const base = (!fake && curEnd != null && curEnd > Date.now()) ? curEnd : Date.now();
-          meta.subEnd = new Date(base + n * DAY_MS).toISOString();
-          await saveMeta({ user_metadata: meta });
+          await saveMeta({ user_metadata: datedMeta(base + n * DAY_MS) });
           action = "adjust_days";
         } else if (op === "set_remaining") {
           const n = Math.max(0, Math.floor(Number(body?.days) || 0));
           const newEnd = Date.now() + n * DAY_MS;
-          await saveCode(codeWindowPatch(primary, newEnd));
-          const meta = { ...(existing.user_metadata || {}) };
-          meta.subEnd = new Date(newEnd).toISOString();
-          await saveMeta({ user_metadata: meta });
+          await saveCode({ ...codeWindowPatch(primary, newEnd), ...datedPlan(primary) });
+          await saveMeta({ user_metadata: datedMeta(newEnd) });
           action = "set_remaining";
         } else if (op === "set_end") {
-          const endMs = parseWhen(body?.end) ?? Date.now();
-          await saveCode(codeWindowPatch(primary, endMs));
-          const meta = { ...(existing.user_metadata || {}) };
-          meta.subEnd = new Date(endMs).toISOString();
-          await saveMeta({ user_metadata: meta });
+          const endMs = parseWhen(body?.end);
+          // A date that cannot be read used to end the subscription on the spot.
+          if (endMs == null) return json({ error: "INVALID_DATE" }, 400, origin);
+          await saveCode({ ...codeWindowPatch(primary, endMs), ...datedPlan(primary) });
+          await saveMeta({ user_metadata: datedMeta(endMs) });
           action = "set_end";
         } else {
           return json({ error: "INVALID_OP" }, 400, origin);
@@ -1384,24 +1461,66 @@ async function handler(req: Request): Promise<Response> {
       if (flags.expired) return json({ error: "EXPIRED" }, 403, origin);
       const deviceId = flags.sync ? "" : (String(p.deviceId || "").slice(0, 80));
       if (!body?.data || typeof body.data !== "object" || Array.isArray(body.data)) return json({ error: "BAD_REQUEST" }, 400, origin);
-      // Compare-and-swap on saved_at: two devices saving together used to read the
-      // same row and the second write dropped the first one's changes. A failed
-      // read throws, because merging into "nothing" would overwrite the gym.
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const cur = must(await sb.from("gyms").select("data,saved_at").eq("code", p.code).eq("device_id", deviceId).maybeSingle());
-        const merged = mergeGymData(cur?.data || {}, body.data);
-        const saved_at = iso(Date.now());
-        if (!cur) {
-          const { error } = await sb.from("gyms").insert({ code: p.code, device_id: deviceId, data: merged, saved_at });
-          if (!error) return json({ ok: true, data: merged }, 200, origin);
-          if (error.code !== "23505") throw error;   // else another device created the row first → merge into it
-          continue;
-        }
-        const q = sb.from("gyms").update({ data: merged, saved_at }).eq("code", p.code).eq("device_id", deviceId);
-        const hit = must(await (cur.saved_at ? q.eq("saved_at", cur.saved_at) : q.is("saved_at", null)).select("code"));
-        if (hit?.length) return json({ ok: true, data: merged }, 200, origin);
-      }
-      return json({ error: "BUSY", message: "Another device is saving — try again" }, 409, origin);
+      const merged = await saveGymData(p.code, deviceId, body.data);
+      return merged
+        ? json({ ok: true, data: merged }, 200, origin)
+        : json({ error: "BUSY", message: "Another device is saving — try again" }, 409, origin);
+    }
+
+    /* trainers' page: the owner asks for one trainer's personal link */
+    if (req.method === "POST" && path === "/api/trainer/link") {
+      const p = authJwt(req);
+      if (!p?.code) return json({ error: "UNAUTHORIZED" }, 401, origin);
+      const flags = await codeFlags(p);
+      if (flags.revoked || flags.suspended || flags.expired || !flags.data) return json({ error: "GYM_INACTIVE" }, 403, origin);
+      if (!flags.sync) return json({ error: "SYNC_REQUIRED" }, 403, origin);
+      const g = must(await sb.from("gyms").select("data").eq("code", p.code).eq("device_id", "").maybeSingle());
+      const trainer = (g?.data?.trainers || []).find((t: any) => isTrainer(t, body?.trainerId));
+      if (!trainer || gymSetting(g?.data, "trainerPortal") !== true) return json({ error: "NOT_SYNCED" }, 409, origin);
+      const token = jwt.sign({ gym: p.code, trainer: trainer.id, key: trainer.portalKey }, JWT_SECRET, { algorithm: "HS256" });
+      return json({ ok: true, token }, 200, origin);
+    }
+
+    /* trainers' page: the trainer's own list */
+    if (req.method === "GET" && path === "/api/trainer/me") {
+      const t = await trainerAccess(req);
+      if (t.error) return json({ error: t.error }, t.status, origin);
+      return json(trainerView(t.data, t.trainer), 200, origin);
+    }
+
+    /* trainers' page: register a new member, credited to the trainer. The page
+       picks the id, so sending the same registration twice adds it once. */
+    if (req.method === "POST" && path === "/api/trainer/members") {
+      const t = await trainerAccess(req);
+      if (t.error) return json({ error: t.error }, t.status, origin);
+      const id = String(body?.id || "");
+      const name = String(body?.name || "").replace(/[\u0000-\u001F\u007F<>]/g, "").trim().slice(0, 60);
+      const phone = String(body?.phone || "").replace(/[^\d+\-() ]/g, "").trim().slice(0, 20);
+      const days = Math.round(Number(body?.days));
+      const paid = Number(body?.paidAmount || 0), due = Number(body?.dueAmount || 0);
+      const money = (n: number) => Number.isFinite(n) && n >= 0 && n <= 1e6;
+      if (!/^m_[a-z0-9]{8,32}$/.test(id) || !name || !TRAINER_PLANS.includes(body?.plan)
+        || !(days >= 1 && days <= 1095) || !money(paid) || !money(due)) return json({ error: "BAD_REQUEST" }, 400, origin);
+      const known = (t.data.members || []).some((m: any) => m?.id === id) || !!t.data._tombstones?.members?.[id];
+      if (known) return json({ ok: true, ...trainerView(t.data, t.trainer) }, 200, origin);
+      const limitKey = `${t.code}:${t.trainer.id}`;
+      if (trainerLimiter.blocked(limitKey)) return json({ error: "RATE_LIMITED", secs: LOCK_MS / 1000 }, 429, origin);
+      trainerLimiter.hit(limitKey);
+      const now = Date.now();
+      // A registration made offline arrives later: its subscription starts when it was made.
+      const at = Number(body?.at), start = at > now - 30 * 86400000 && at < now ? at : now;
+      const member = {
+        id, name, phone, tag: "", plan: body.plan, paidAmount: paid, dueAmount: due, photo: "", status: "active",
+        joinDate: start, expiresAt: start + days * 86400000, checkins: 0,
+        trainerId: t.trainer.id, addedBy: "trainer", createdAt: start, updatedAt: now,
+      };
+      const ledger = paid > 0 ? [{
+        id: `l_${id.slice(2)}`, type: "revenue", amount: paid, description: `Membership: ${name}`, category: "subscriptions",
+        method: "cash", memberId: id, trainerId: t.trainer.id, date: start, createdAt: now, updatedAt: now,
+      }] : [];
+      const merged = await saveGymData(t.code, "", { members: [member], ledger });
+      if (!merged) return json({ error: "BUSY" }, 409, origin);
+      return json({ ok: true, ...trainerView(merged, t.trainer) }, 200, origin);
     }
 
     /* admin login */
@@ -2012,7 +2131,8 @@ async function handler(req: Request): Promise<Response> {
         if (search) {
           const email = (u.email || "").toLowerCase();
           const name = (u.user_metadata?.full_name || "").toLowerCase();
-          return email.includes(search) || name.includes(search);
+          const gym = (u.user_metadata?.gym_name || "").toLowerCase();
+          return email.includes(search) || name.includes(search) || gym.includes(search) || String(u.id).includes(search);
         }
         return true;
       }).filter((u) => {
@@ -2337,6 +2457,7 @@ async function handler(req: Request): Promise<Response> {
         .update({ resolved, resolved_at: resolved ? new Date().toISOString() : null, resolved_by: ADMIN_EMAIL })
         .eq("id", id);
       if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
+      await logAdminAction(ADMIN_EMAIL, "resolve_error", "error", String(id), { resolved }, req);
       return json({ ok: true }, 200, origin);
     }
 

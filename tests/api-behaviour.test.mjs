@@ -223,3 +223,100 @@ test("the contact form is rate limited", async () => {
   for (let i = 0; i < 5; i++) assert.equal((await send()).status, 200);
   assert.equal((await send()).status, 429);
 });
+
+// ---------- trainers' page ----------
+const KEY = "k_0123456789abcdef";
+const trainerGym = (o = {}) => ({
+  code: "AAAAAA", device_id: "", saved_at: new Date().toISOString(),
+  data: {
+    trainers: [{ id: "t1", name: "Ahmad", salary: 900, portalKey: KEY, updatedAt: 1 }, { id: "t2", name: "Sami", portalKey: "k_ffffffffffffffff", updatedAt: 1 }],
+    settings: [{ id: "trainerPortal", value: true, updatedAt: 1 }, { id: "gymName", value: "Gym", updatedAt: 1 }],
+    members: [
+      { id: "m1", name: "Ended", trainerId: "t1", status: "active", expiresAt: Date.now() - DAY, paidAmount: 77, dueAmount: 5, updatedAt: 1 },
+      { id: "m2", name: "Frozen", trainerId: "t1", status: "frozen", remainingDays: 9, expiresAt: Date.now() - DAY, updatedAt: 1 },
+      { id: "m3", name: "Active", trainerId: "t1", status: "active", expiresAt: Date.now() + DAY, updatedAt: 1 },
+      { id: "m4", name: "OtherTrainer", trainerId: "t2", status: "active", expiresAt: Date.now() - DAY, updatedAt: 1 },
+      { id: "m5", name: "NoTrainer", status: "active", expiresAt: Date.now() - DAY, updatedAt: 1 },
+    ],
+    ledger: [{ id: "l1", type: "revenue", amount: 777, updatedAt: 1 }], ...o,
+  },
+});
+async function trainerLink(trainerId = "t1") {
+  const r = await call("POST", "/api/trainer/link", { trainerId }, tok("AAAAAA"));
+  return r.body.token;
+}
+const signup = (o) => ({ id: "m_0123456789abcdef", name: "New", phone: "0599", plan: "pro", days: 30, paidAmount: 49, dueAmount: 10, ...o });
+
+test("trainers' page: a trainer sees only their own ended and frozen members, and no money", async () => {
+  db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym()];
+  const r = await call("GET", "/api/trainer/me", null, await trainerLink());
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.ended.map((m) => m.name), ["Ended"]);
+  assert.deepEqual(r.body.frozen.map((m) => m.name), ["Frozen"]);
+  assert.doesNotMatch(JSON.stringify(r.body), /OtherTrainer|NoTrainer|777|900|salary|paidAmount|dueAmount|portalKey/);
+});
+
+test("trainers' page: the link opens nothing that belongs to the owner", async () => {
+  db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym()];
+  const t = await trainerLink();
+  for (const [m, p, b] of [["GET", "/api/gym"], ["PUT", "/api/gym", { data: { members: [] } }], ["POST", "/api/trainer/link", { trainerId: "t2" }],
+    ["POST", "/api/auth/set-password", { password: "newpass123" }], ["GET", "/api/users"]]) {
+    const r = await call(m, p, b, t);
+    assert.ok(r.status === 401 || r.status === 403, `${m} ${p} → ${r.status}`);
+  }
+  assert.equal(db.tables.codes[0].pass_hash, undefined);
+  assert.equal((await call("GET", "/api/trainer/me", null, tok("AAAAAA"))).status, 401, "an owner's token is not a trainer's");
+});
+
+test("trainers' page: a registration reaches the gym once, with its payment, credited to the trainer", async () => {
+  db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym()];
+  const t = await trainerLink();
+  const r = await call("POST", "/api/trainer/members", signup({ trainerId: "t2", status: "frozen" }), t);
+  assert.equal(r.status, 200);
+  await call("POST", "/api/trainer/members", signup(), t); // the phone sends it again
+  const { members, ledger } = db.tables.gyms[0].data;
+  const added = members.filter((m) => m.name === "New");
+  assert.equal(added.length, 1);
+  assert.deepEqual([added[0].trainerId, added[0].addedBy, added[0].status, added[0].dueAmount], ["t1", "trainer", "active", 10]);
+  assert.equal(members.length, 6, "nobody else was touched");
+  assert.deepEqual(ledger.filter((l) => l.memberId === added[0].id).map((l) => [l.amount, l.trainerId, l.type]), [[49, "t1", "revenue"]]);
+  assert.equal(r.body.registeredMonth, 1);
+});
+
+test("trainers' page: a registration the owner deleted does not come back, and bad input is refused", async () => {
+  db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym({ _tombstones: { members: { m_0123456789abcdef: 5 } } })];
+  const t = await trainerLink();
+  assert.equal((await call("POST", "/api/trainer/members", signup(), t)).status, 200);
+  for (const bad of [{ id: "m1" }, { name: " " }, { days: 0 }, { days: 5000 }, { plan: "free" }, { paidAmount: -1 }, { dueAmount: "x" }]) {
+    assert.equal((await call("POST", "/api/trainer/members", signup({ id: "m_aaaaaaaaaaaaaaaa", ...bad }), t)).status, 400, JSON.stringify(bad));
+  }
+  assert.equal(db.tables.gyms[0].data.members.length, 5);
+});
+
+test("trainers' page: closed by the owner, by a new key, by deleting the trainer, or with the gym", async () => {
+  const closed = async (change) => {
+    db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym()];
+    const t = await trainerLink();
+    change(db.tables.gyms[0].data, db.tables.codes[0]);
+    return (await call("GET", "/api/trainer/me", null, t)).body.error;
+  };
+  assert.equal(await closed((d) => { d.settings[0].value = false; }), "LINK_DISABLED");
+  assert.equal(await closed((d) => { d.trainers[0].portalKey = "k_another_key_123456"; }), "LINK_DISABLED");
+  assert.equal(await closed((d) => { d.trainers[0].portalKey = null; }), "LINK_DISABLED");
+  assert.equal(await closed((d) => { d.trainers.shift(); }), "LINK_DISABLED");
+  assert.equal(await closed((d, c) => { c.revoked = true; }), "GYM_INACTIVE");
+  assert.equal(await closed((d, c) => { c.sync_enabled = false; }), "GYM_INACTIVE");
+});
+
+test("trainers' page: no link before the owner turns the page on", async () => {
+  db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym({ settings: [] })];
+  assert.equal((await call("POST", "/api/trainer/link", { trainerId: "t1" }, tok("AAAAAA"))).status, 409);
+});
+
+test("fixed bills and shared settings reach the gym's other devices", async () => {
+  db.tables.codes = [codeRow()];
+  await call("PUT", "/api/gym", { data: { bills: [{ id: "b1", updatedAt: 1 }], settings: [{ id: "prices", value: { pro: 60 }, updatedAt: 2 }] } }, tok("AAAAAA", "d1"));
+  await call("PUT", "/api/gym", { data: { members: [] } }, tok("AAAAAA", "d2")); // an older version of the app
+  const r = await call("GET", "/api/gym", null, tok("AAAAAA", "d3"));
+  assert.deepEqual([r.body.data.bills.length, r.body.data.settings[0].value.pro], [1, 60]);
+});

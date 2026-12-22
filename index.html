@@ -451,7 +451,7 @@
       } else {
         // Fallback for older browsers - show after short delay
         setTimeout(function() {
-          document.queryctorAll('.material-symbols-outlined').forEach(function(el) {
+          document.querySelectorAll('.material-symbols-outlined').forEach(function(el) {
             el.classList.add('font-loaded');
           });
         }, 500);

@@ -8,7 +8,10 @@ import { requireWrite } from "./access.js";
 import { codeSessionFromRecord, readSession, writeSession } from "./session.js";
 
 const PREFIX = "dp_";
-const COLLECTIONS = ["members", "devices", "trainers", "ledger", "checkins", "notifications", "audit_log"];
+// "bills" are the monthly fixed expenses; "settings" holds one row per shared option
+// (prices, gym name, trainers' page) so every device of the gym has the same ones.
+const COLLECTIONS = ["members", "devices", "trainers", "ledger", "bills", "settings", "checkins", "notifications", "audit_log"];
+const TABLES = COLLECTIONS.filter((c) => c !== "settings"); // what a spreadsheet export holds
 const TOMB_KEY = "dp_tombstones";
 const LEGACY_AUDIT_KEY = "dp_audit_log"; // one log shared by every account on the device
 const AUDIT_MAX = 5000; // احتفظ بـ 5000 عملية كحد أقصى
@@ -322,6 +325,17 @@ function mergeTombstones(a, b) {
   return out;
 }
 
+// Does the merged state hold anything the cloud copy lacks?
+function cloudIsBehind(merged, tombstones, cloud) {
+  if (!cloud) return true;
+  const rows = Object.keys(merged).some((c) => {
+    const there = new Map((cloud[c] || []).map((x) => [x.id, tsOf(x)]));
+    return merged[c].length !== there.size || merged[c].some((x) => there.get(x.id) !== tsOf(x));
+  });
+  return rows || Object.keys(tombstones || {}).some((c) =>
+    Object.keys(tombstones[c]).some((id) => (Number(cloud._tombstones?.[c]?.[id]) || 0) < tombstones[c][id]));
+}
+
 function mergeStates(local, cloud, tombstones) {
   const result = {};
   COLLECTIONS.forEach((c) => {
@@ -401,6 +415,8 @@ async function syncNow() {
     writeTomb(mergedTomb);
     _suppressCloud = false;
     const seq = _editSeq;
+    // Nothing new here: do not upload the whole gym again every 20 seconds.
+    if (!cloudIsBehind(merged, mergedTomb, cloud)) { markSaved(seq); return; }
     const push = {};
     COLLECTIONS.forEach((c) => { if (c in merged) push[c] = merged[c]; });
     push._tombstones = mergedTomb;
@@ -482,14 +498,16 @@ export const PLANS = [
 export function planPrices() {
   const defaults = Object.fromEntries(PLANS.map((p) => [p.key, p.defaultPrice]));
   try {
-    const saved = JSON.parse(localStorage.getItem(PLAN_PRICES_KEY));
+    const saved = store.setting("prices") || JSON.parse(localStorage.getItem(PLAN_PRICES_KEY));
     if (saved && typeof saved === "object") return { ...defaults, ...saved };
   } catch {}
   return defaults;
 }
 
 export function savePlanPrices(prices) {
+  if (!store.saveSetting("prices", prices)) return false;
   localStorage.setItem(PLAN_PRICES_KEY, JSON.stringify(prices));
+  return true;
 }
 
 // Sort members newest-join-first (deterministic). The stored array order can
@@ -659,7 +677,15 @@ export const store = {
     return () => listeners.get(col).delete(cb);
   },
 
-  insert(col, data, { autoLedger = true } = {}) {
+  /** A gym-wide option, the same on every device. Undefined until someone sets it. */
+  setting(id) {
+    return this.get("settings", id)?.value;
+  },
+  saveSetting(id, value) {
+    return this.get("settings", id) ? this.update("settings", id, { value }) : this.insert("settings", { id, value });
+  },
+
+  insert(col, data, { autoLedger = true, method } = {}) {
     if (!requireWrite(`add ${col}`)) return null;
     const item = { id: uid(col[0]), createdAt: Date.now(), updatedAt: Date.now(), ...data };
     const list = this.all(col);
@@ -675,6 +701,9 @@ export const store = {
         amount: Number(data.paidAmount),
         description: `Membership: ${data.name}`,
         category: "subscriptions",
+        memberId: item.id,
+        ...(data.trainerId ? { trainerId: data.trainerId } : {}),
+        ...(method ? { method } : {}),
         date: Date.now(),
       });
     }
@@ -734,7 +763,7 @@ export const store = {
     const now = Date.now();
     const tomb = readTomb();
     COLLECTIONS.forEach((c) => {
-      if (c === "audit_log") return; // the record of who did what survives a reset
+      if (c === "audit_log" || c === "settings") return; // the record of who did what, and the gym's options, survive a reset
       (read(c) || []).forEach((item) => {
         if (item && item.id) { tomb[c] = tomb[c] || {}; tomb[c][item.id] = now; }
       });
@@ -779,7 +808,7 @@ export const store = {
     await ensureXLSX();
     if (typeof XLSX === 'undefined') throw new Error('SheetJS not loaded');
     const wb = XLSX.utils.book_new();
-    COLLECTIONS.forEach((c) => {
+    TABLES.forEach((c) => {
       const data = this.all(c);
       if (data.length === 0) {
         // Still create sheet with headers
@@ -787,7 +816,7 @@ export const store = {
         XLSX.utils.book_append_sheet(wb, ws, c);
         return;
       }
-      const headers = Object.keys(data[0]);
+      const headers = [...new Set(data.flatMap(Object.keys))]; // rows do not all hold the same fields
       const rows = data.map((row) => headers.map((h) => row[h]));
       const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
       // Set column widths
@@ -802,14 +831,14 @@ export const store = {
   /** Export all collections to CSV (single file, collections separated by blank row) */
   exportToCSV() {
     let csv = '';
-    COLLECTIONS.forEach((c) => {
+    TABLES.forEach((c) => {
       const data = this.all(c);
       csv += `=== ${c.toUpperCase()} ===\n`;
       if (data.length === 0) {
         csv += '\n';
         return;
       }
-      const headers = Object.keys(data[0]);
+      const headers = [...new Set(data.flatMap(Object.keys))]; // rows do not all hold the same fields
       csv += headers.join(',') + '\n';
       data.forEach((row) => {
         csv += headers.map((h) => {

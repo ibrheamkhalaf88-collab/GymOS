@@ -128,11 +128,11 @@
           <label class="text-xs uppercase tracking-widest opacity-60 px-1 block mb-1.5" style="color:#c4c9ac;">
             Two-factor code / رمز التحقق الثنائي
           </label>
-          <input id="totpCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+          <input id="totpCode" type="text" maxlength="10" autocomplete="one-time-code"
             class="auth-input" placeholder="123456" dir="ltr"
             style="letter-spacing:.4em; text-align:center;" />
           <p id="totpHint" class="text-xs opacity-60 px-1 mt-1.5" style="color:#c4c9ac;">
-            Open Google Authenticator and enter the current 6-digit code / افتح Google Authenticator وأدخل الرمز الحالي من 6 أرقام
+            The 6-digit code from Google Authenticator, or a recovery code / رمز 6 أرقام من Google Authenticator، أو رمز استرداد
           </p>
         </div>
 
@@ -363,7 +363,7 @@
 
       const email = $('#adminEmail').value.trim().toLowerCase();
       const password = $('#adminPassword').value;
-      const totp = (totpInput?.value || '').trim();
+      const totp = (totpInput?.value || '').trim().toUpperCase();
 
       if (!email || !password) {
         setMsg('All fields are required / جميع الحقول مطلوبة');

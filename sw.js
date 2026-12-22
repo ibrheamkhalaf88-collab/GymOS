@@ -4,13 +4,13 @@ const CACHE = "dp-cache-v35";
 const ASSETS = [
   "index.html", "onboarding.html", "activate.html", "app.html",
   "login.html", "signup.html", "reset-password.html", "auth/callback.html",
-  "privacy-policy.html", "contact.html",
+  "privacy-policy.html", "contact.html", "trainer.html",
   "css/theme.css",
   // The app's module graph is precached, not just the HTML shell. These are
   // hard `import` dependencies (app.js -> store.js -> access.js), and the
   // module missing from the cache kills the whole app on a cold offline start.
   "js/app.js", "js/access.js", "js/store.js", "js/db.js", "js/license.js",
-  "js/version.js",
+  "js/version.js", "js/finance.js", "js/trainer.js",
   "js/i18n.js", "js/ui.js", "js/validate.js", "js/config.js",
   "js/supabase-client.js", "js/login.js", "js/activate.js", "js/signup.js",
   "js/tailwind-config.js", "js/pwa.js",

@@ -17,6 +17,9 @@
 |--------|----------|-------|
 | GET | `/api/gym` 🔒 | `{savedAt, data:{members,devices,trainers,ledger,...}}` |
 | PUT | `/api/gym` 🔒 | حفظ كامل `{data:{...}}` |
+| POST | `/api/trainer/link` 🔒 | `{trainerId}` → رابط المدرب الشخصي `{token}` (بعد تفعيل صفحة المدربين) |
+| GET | `/api/trainer/me` (رمز المدرب) | متدربوه المنتهين والمجمّدين وعدد من سجّلهم، بلا أي بيانات مالية |
+| POST | `/api/trainer/members` (رمز المدرب) | تسجيل عضو جديد باسم المدرب، والإرسال المكرر لا يكرره |
 
 ## الأدمن (تسجيل دخول ثم Bearer)
 

@@ -253,6 +253,16 @@ export const codesDb = {
     }
   },
 
+  /** The personal link token of one trainer (see trainer.html). */
+  async trainerLink(trainerId) {
+    try {
+      const r = await api("/api/trainer/link", { method: "POST", auth: true, body: { trainerId } });
+      return { ok: true, token: r.token };
+    } catch (err) {
+      return { ok: false, error: err.code || "FAILED" };
+    }
+  },
+
   async loadGym(code) {
     try {
       const g = await api("/api/gym", { auth: true });
