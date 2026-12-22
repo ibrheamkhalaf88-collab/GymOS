@@ -137,6 +137,22 @@ export function statement(ledger, { start, end }, previous, now = Date.now(), ke
   };
 }
 
+/** Money in and out per section: `lines` item by item, `totals` for each section
+ *  and under "all" for everything. `sectionOf(row)` names the row's section. */
+export function bySection(rows, sectionOf) {
+  const lines = new Map(), sums = { all: { in: 0, out: 0 } };
+  rows.forEach((l) => {
+    const type = l.type === "expense" ? "expense" : "revenue", way = type === "expense" ? "out" : "in";
+    const key = type === "expense" ? l.category || "" : sourceOf(l), id = `${type}:${key}`, s = sectionOf(l);
+    if (!lines.has(id)) lines.set(id, { type, key, all: 0 });
+    const line = lines.get(id);
+    sums[s] ||= { in: 0, out: 0 };
+    for (const k of [s, "all"]) { line[k] = (line[k] || 0) + num(l.amount); sums[k][way] += num(l.amount); }
+  });
+  const sorted = [...lines.values()].sort((a, b) => b.all - a.all);
+  return { revenue: sorted.filter((x) => x.type === "revenue"), expense: sorted.filter((x) => x.type === "expense"), totals: sums };
+}
+
 /** Oldest first, ending with the month at `offset`. */
 export function monthlyHistory(ledger, months = 6, offset = 0, now = Date.now()) {
   return Array.from({ length: months }, (_, i) => {

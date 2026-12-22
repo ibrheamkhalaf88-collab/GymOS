@@ -3,12 +3,12 @@
 // Screens: dashboard / roster / hardware / ledger / reports / profile
 // ============================================================
 
-import {
+import { bySection,
   AUTO_CATEGORIES, CATEGORIES, METHODS, categoryName, changePct, debtors, monthSummary, monthlyHistory,
   salaryOwed, totals, trainerStats, unpaidBills,
   PERIODS, fridgeAccount, periodBounds, statement,
 } from "./finance.js";
-import { store, uid, PLANS, planPrices, savePlanPrices, memberStatus as effStatus, paidUntil, SECTIONS, inSection } from "./store.js";
+import { store, uid, PLANS, planPrices, savePlanPrices, memberStatus as effStatus, paidUntil, SECTIONS, SECTION_KEY, inSection } from "./store.js";
 import { clearJwt, getJwt } from "./db.js";
 import { license } from "./license.js";
 import { i18n, currentLang } from "./i18n.js";
@@ -645,6 +645,14 @@ function syncExpiryNotifications() {
   }
 }
 
+/** Alerts of this section: an expiry alert carries its member's id. */
+function notificationsHere() {
+  const s = section(), list = store.all("notifications");
+  if (!s) return list;
+  const other = store.all("members").filter((m) => SECTIONS[m.gender] && m.gender !== s).map((m) => `exp_${m.id}_`);
+  return list.filter((n) => !other.some((p) => String(n.id).startsWith(p)));
+}
+
 // An account opened without a licence code has no dp_license record — describe
 // its session instead so the dashboard & profile always render.
 function effectiveLicense() {
@@ -713,6 +721,7 @@ function show(tab, keepScroll = false) {
   // Finance always opens on the CURRENT month (today) unless you are
   // already browsing inside it; chip filter / search / paging reset too
   if (tab === "statement" && prevTab !== "statement") Object.assign(stmt, { kind: "month", offset: 0, by: "source", open: new Set() });
+  if (tab === "sheet" && prevTab !== "sheet") Object.assign(sheet, { kind: "month", offset: 0, section: section() });
   if (tab === "ledger" && prevTab !== "ledger") {
     ledgerOffset = 0;
     ledgerFilter = "all";
@@ -726,10 +735,12 @@ function show(tab, keepScroll = false) {
     hardware: ["HARDWARE STATUS", "حالة الأجهزة"],
     ledger: ["LEDGER", "المالية"],
     statement: ["FINANCIAL STATEMENT", "القائمة المالية"],
+    sheet: ["FULL FINANCES", "المالية الكاملة"],
     reports: ["MONTHLY REPORTS", "التقارير الشهرية"],
     profile: ["PROFILE", "حسابي"],
   };
-  $("#fab").classList.toggle("!hidden", ["profile", "reports", "statement"].includes(tab));
+  paintSection();
+  $("#fab").classList.toggle("!hidden", ["profile", "reports", "statement", "sheet"].includes(tab));
   $("#pageTitleEn").textContent = titles[tab][0];
   $("#pageTitleAr").textContent = titles[tab][1];
 
@@ -761,7 +772,7 @@ function show(tab, keepScroll = false) {
 
   if ($("#pageActions")) $("#pageActions").innerHTML = "";
   screen.innerHTML = "";
-  ({ dashboard: viewDashboard, roster: viewRoster, hardware: viewHardware, ledger: viewLedger, statement: viewStatement, reports: viewReports, profile: viewProfile }[tab] || viewDashboard)();
+  ({ dashboard: viewDashboard, roster: viewRoster, hardware: viewHardware, ledger: viewLedger, statement: viewStatement, sheet: viewSheet, reports: viewReports, profile: viewProfile }[tab] || viewDashboard)();
 }
 
 document.querySelectorAll(".nav-tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
@@ -791,7 +802,7 @@ document.querySelectorAll(".nav-tab").forEach((b) => b.addEventListener("click",
 // ---------- Notifications dropdown ----------
 $("#mNotifBtn").addEventListener("click", () => {
   const t = i18n.t;
-  const list = store.all("notifications");
+  const list = notificationsHere();
   const sevStyle = (sev) => sev === "alert" ? "#ff3366" : sev === "info" ? "#ccff00" : "#d1e5f3";
   openModal(`
     <h3 class="font-headline font-bold uppercase tracking-tight mb-4">${t.systemFeed}</h3>
@@ -860,12 +871,12 @@ function viewDashboard() {
 
   // System feed derived from real data + notifications
   const feed = [];
-  store.all("devices").filter((d) => d.maintenanceStatus === "in-repair").slice(0, 1).forEach((d) =>
+  store.here("devices", { shared: true }).filter((d) => d.maintenanceStatus === "in-repair").slice(0, 1).forEach((d) =>
     feed.push({ sev: "alert",
       en: `${d.name} — in repair`, ar: `${d.name} قيد التصليح`,
       subEn: d.issue || "Maintenance required", subAr: d.issue || "يتطلب صيانة",
       time: d.updatedAt || Date.now() }));
-  store.all("notifications").slice(0, 1).forEach((n) =>
+  notificationsHere().slice(0, 1).forEach((n) =>
     feed.push({ sev: n.severity, en: n.titleEn, ar: n.titleAr, subEn: n.subEn, subAr: n.subAr, time: n.time }));
 
   const absTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -873,11 +884,11 @@ function viewDashboard() {
   // Members whose expiry lands within the next 7 days + those who lapsed in
   // the last 7 — the owner's daily follow-up list. Each row jumps straight
   // into a WhatsApp message. The full count feeds the stat card.
-  const expiringAll = sectionMembers()
+  const expiringAll = store.here("members")
     .filter((m) => { const left = m.expiresAt - Date.now(); return m.status !== "frozen" && left > 0 && left <= 7 * DAY; })
     .sort((a, b) => a.expiresAt - b.expiresAt);
   const expiring = expiringAll.slice(0, 6);
-  const winback = sectionMembers()
+  const winback = store.here("members")
     .filter((m) => { const left = m.expiresAt - Date.now(); return m.status !== "frozen" && left <= 0 && left >= -7 * DAY; })
     .sort((a, b) => b.expiresAt - a.expiresAt)
     .slice(0, 6);
@@ -892,7 +903,7 @@ function viewDashboard() {
       <p class="text-sm text-muted mt-1">ابدأ بإضافة أول عضو، وبعدها رح تظهر هون الاشتراكات والتجديدات والأرباح.</p>
     </div>
     <button id="firstMemberBtn" class="btn-primary w-full">إضافة أول عضو / Add first member</button>
-  </div>` : sectionBar()}
+  </div>` : ""}
   <!-- Sync Status Bar -->
   <div id="syncStatusBar" class="mb-4 p-3 bg-surface border border-outline-variant rounded-lg flex items-center justify-between gap-4">
     <div class="flex items-center gap-3">
@@ -1087,7 +1098,6 @@ function viewDashboard() {
       </div>`).join("")}
   </div>`;
 
-  wireSectionBar();
   $("#firstMemberBtn")?.addEventListener("click", () => openMemberModal());
   screen.querySelectorAll("[data-goto]").forEach((card) => card.addEventListener("click", () => {
     const [tab, filter] = card.dataset.goto.split(":");
@@ -1103,8 +1113,8 @@ async function drawCheckinsChart(days) {
   const canvas = $("#growthChart");
   if (!canvas) return;
   await ensureChart();
-  if (!window.Chart) return;
-  const data = days === 7 ? store.stats().checkins7 : store.stats().checkins30;
+  if (!window.Chart || !canvas.isConnected) return; // left the page while it loaded
+  const data = days === 7 ? store.stats(section()).checkins7 : store.stats(section()).checkins30;
   $("#checkinsTitleEn").textContent = `Check-ins (${days}D)`;
   $("#checkinsTitleAr").textContent = days === 7 ? "تسجيلات الدخول (7 أيام)" : "تسجيلات الدخول (30 يوم)";
   $("#checkinsEmpty").classList.toggle("hidden", data.some(Boolean));
@@ -1168,39 +1178,61 @@ async function drawCheckinsChart(days) {
 /* ============================================================
    ROSTER  (docs/design/roster_v2)
    ============================================================ */
-// The gym's setting is shared; the section being looked at stays on this device,
-// so the phone at the women's desk keeps showing the women.
-const SECTION_KEY = "dp_section";
+// Split on = two gyms in one app: every screen shows the chosen section only.
 function splitOn() { return store.setting("splitGender") === true; }
-function section() {
-  if (!splitOn()) return "";
-  const s = localStorage.getItem(SECTION_KEY) || "";
-  if (s === "none") return store.all("members").some((m) => inSection(m, "none")) ? s : "";
-  return SECTIONS[s] ? s : "";
-}
-const sectionMembers = () => { const s = section(); return store.all("members").filter((m) => inSection(m, s)); };
+const section = () => store.section();
+const sectionTitle = () => (section() ? `قسم ${section() === "male" ? "الشباب" : "البنات"}` : "");
+const unsorted = () => (splitOn() ? store.all("members").filter((m) => inSection(m, "none")) : []);
 function setSplit(on) {
   if (!store.saveSetting("splitGender", on)) return false; // access gate opened
-  const waiting = store.all("members").filter((m) => inSection(m, "none")).length;
+  const waiting = unsorted().length;
   showToast(!on ? "رجع الكل مع بعض — تصنيف الأعضاء محفوظ" : waiting ? `انفصلت الأقسام — باقي ${waiting} عضو بدون قسم، صنّفهم من صفحة الأعضاء` : "انفصل قسم الشباب عن قسم البنات");
   return true;
 }
+function setSection(s) {
+  localStorage.setItem(SECTION_KEY, s);
+  rosterQuery = ""; ledgerQuery = "";
+  if (currentTab === "sheet") sheet.section = s;
+  show(currentTab === "profile" ? "dashboard" : currentTab);
+  showToast(s ? `إنت هلأ بـ${sectionTitle()}` : "إنت هلأ بالقسمين مع بعض");
+}
+const SECTION_TABS = [["male", "👨 شباب"], ["female", "👩 بنات"], ["", "👥 الكل"]];
 function sectionBar() {
-  if (!splitOn()) return "";
-  const members = store.all("members"), cur = section();
-  const count = (s) => members.filter((m) => inSection(m, s)).length;
-  const items = [["male", "👨 شباب"], ["female", "👩 بنات"], ["", "الكل"], ...(count("none") ? [["none", "❔ بدون قسم"]] : [])];
+  const cur = section();
   return `
   <div class="flex gap-2 bg-surface-container cyber-border rounded-2xl p-1.5" dir="rtl" role="group" aria-label="القسم">
-    ${items.map(([s, name]) => `
-      <button type="button" data-section="${s}" aria-pressed="${s === cur}" class="flex-1 min-h-[48px] rounded-xl font-arabic font-bold text-sm transition-colors ${s === cur ? "bg-primary text-black" : "text-muted hover:text-white"}">${name} <span class="text-[11px] opacity-70">${count(s)}</span></button>`).join("")}
+    ${SECTION_TABS.map(([s, name]) => `
+      <button type="button" data-section="${s}" aria-pressed="${s === cur}" class="flex-1 min-h-[52px] rounded-xl font-arabic font-bold text-base transition-colors ${s === cur ? "bg-primary text-black" : "text-muted hover:text-white"}">${name} <span class="text-[11px] opacity-70">${store.here("members", { section: s }).length}</span></button>`).join("")}
   </div>`;
 }
-function wireSectionBar() {
-  screen.querySelectorAll("[data-section]").forEach((b) => {
-    b.onclick = () => { localStorage.setItem(SECTION_KEY, b.dataset.section); rerender(); };
+function wireSectionBar(root, done = () => {}) {
+  root.querySelectorAll("[data-section]").forEach((b) => { b.onclick = () => { done(); setSection(b.dataset.section); }; });
+}
+// The colour and the name in the header say which section this is, on every screen.
+function paintSection() {
+  document.body.dataset.section = section();
+  $("#notifDot").classList.toggle("hidden", !notificationsHere().length);
+  document.querySelectorAll("[data-section-badge]").forEach((b) => {
+    b.classList.toggle("hidden", !splitOn());
+    b.textContent = `${SECTION_TABS.find(([s]) => s === section())[1]} ▾`;
+    b.onclick = () => {
+      const mod = openModal(`<h3 class="font-arabic font-bold text-lg mb-4" dir="rtl">انتقل لقسم</h3>${sectionBar()}`);
+      wireSectionBar(mod.el, mod.close);
+    };
   });
 }
+/** The section field of a form. `shared` offers "both" for what belongs to the whole gym. */
+const sectionField = (cur, shared = "مشترك للقسمين") => (splitOn() ? `
+  <div><label class="${FIELD_LABEL}">القسم</label>
+    <select name="gender" class="dp-field mt-1"><option value="">${shared}</option>
+      ${Object.entries(SECTIONS).map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("")}</select></div>` : "");
+const sectionOf = (fd) => (fd.has("gender") ? { gender: fd.get("gender") } : {});
+/** In one section's finance: where the whole gym's money is. */
+const sharedNote = () => (section() ? `
+  <div class="bg-surface-container cyber-border rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 font-arabic" dir="rtl">
+    <p class="text-sm text-muted min-w-0">هذه مالية <b class="text-white">${sectionTitle()}</b> بس. المشترك (مثل الإيجار) ومجموع القسمين بصفحة «الكل».</p>
+    <button type="button" data-section="" class="btn-secondary text-xs px-4 min-h-[44px]">افتح مجموع القسمين</button>
+  </div>` : "");
 // Members from before the split, each with one tap to sort them.
 const sortRow = (m) => `
   <div class="bg-surface cyber-border rounded-lg p-4 flex items-center justify-between gap-3" dir="rtl">
@@ -1213,10 +1245,10 @@ let rosterFilter = "active";
 let rosterQuery = "";
 
 function viewRoster() {
-  const nowM = new Date(); nowM.setDate(1); nowM.setHours(0, 0, 0, 0);
+  const waiting = unsorted().length;
+  if (rosterFilter === "unsorted" && !waiting) rosterFilter = "active";
 
   screen.innerHTML = `
-    ${sectionBar()}
     <!-- Search & Filters (all screens) -->
     <div class="flex flex-col gap-4">
       <div class="relative">
@@ -1224,12 +1256,12 @@ function viewRoster() {
         <input id="rosterSearch" placeholder="ابحث بالاسم أو الرقم / Search" class="w-full bg-surface-container border border-outline-variant rounded-full pl-10 pr-4 py-3 text-sm font-label focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all placeholder:text-muted/50"/>
       </div>
       <div class="flex gap-2 overflow-x-auto pb-2 no-scrollbar -mx-4 px-4">
-        ${["all", "active", "expired", "trainers", "trial", "frozen"].map((f) => `
+        ${[...(waiting ? ["unsorted"] : []), "all", "active", "expired", "trainers", "trial", "frozen"].map((f) => `
           <button data-filter="${f}" class="roster-filter whitespace-nowrap px-5 py-3 rounded-full border font-label tracking-wider active:scale-95 transition-transform flex flex-col items-center gap-0.5 min-w-[92px]
             ${((rosterFilter === "" && f === "all") || f === rosterFilter)
               ? "border-primary bg-primary/10 text-primary shadow-neon"
               : "border-outline-variant bg-surface-container text-muted hover:text-white"}">
-            <span class="font-arabic font-bold text-[15px]">${FILTER_EMOJI[f] || ""} ${i18n.t.statuses[f] || (f === "all" ? "الكل" : f === "trainers" ? "مدربون" : f)}</span>
+            <span class="font-arabic font-bold text-[15px]">${FILTER_EMOJI[f] || ""} ${i18n.t.statuses[f] || (f === "all" ? "الكل" : f === "trainers" ? "مدربون" : f === "unsorted" ? `بدون قسم (${waiting})` : f)}</span>
             <span class="text-[11px] uppercase opacity-70">${f.toUpperCase()}</span>
           </button>`).join("")}
       </div>
@@ -1254,7 +1286,7 @@ function viewRoster() {
 
     // ── TRAINERS view ──
     if (rosterFilter === "trainers") {
-      const trainers = store.all("trainers").filter((tr) => !SECTIONS[tr.gender] || section() === "none" || inSection(tr, section()));
+      const trainers = store.here("trainers", { shared: true });
       grid.innerHTML = trainers.length ? trainers.map(trainerCard).join("")
         : `<div class="col-span-full text-center text-muted py-12 text-sm">📭 ما في مدربين — ضيف من NEW فوق</div>`;
       grid.querySelectorAll("[data-trainer]").forEach((c) =>
@@ -1283,9 +1315,9 @@ function viewRoster() {
     }
 
     // ── NOT SORTED YET — every status, a tap each ──
-    if (section() === "none") {
+    if (rosterFilter === "unsorted") {
       const qNone = rosterQuery.trim().toLowerCase();
-      grid.innerHTML = store.sortMembers(sectionMembers())
+      grid.innerHTML = store.sortMembers(unsorted())
         .filter((mm) => !qNone || mm.name.toLowerCase().includes(qNone) || String(mm.phone).includes(qNone)).map(sortRow).join("");
       grid.querySelectorAll("[data-sort]").forEach((b) => {
         b.onclick = () => store.update("members", b.dataset.sort, { gender: b.dataset.to });
@@ -1296,7 +1328,7 @@ function viewRoster() {
     // ── ALL — notebook register book (one row per member, every status) ──
     if (rosterFilter === "all") {
       const qAll = rosterQuery.trim().toLowerCase();
-      const rows = store.sortMembers(sectionMembers())
+      const rows = store.sortMembers(store.here("members"))
         .filter((mm) => !qAll || mm.name.toLowerCase().includes(qAll) || String(mm.phone).includes(qAll));
       grid.innerHTML = registerBook(rows);
       grid.querySelectorAll("[data-member]").forEach((card) =>
@@ -1306,7 +1338,7 @@ function viewRoster() {
 
     // ── MEMBERS view ──
     const q = rosterQuery.trim().toLowerCase();
-    let members = store.sortMembers(sectionMembers());
+    let members = store.sortMembers(store.here("members"));
     if (rosterFilter) members = members.filter((m) => effStatus(m) === rosterFilter);
     if (q) members = members.filter((m) => m.name.toLowerCase().includes(q) || String(m.phone).includes(q));
 
@@ -1318,7 +1350,6 @@ function viewRoster() {
       card.addEventListener("click", () => openMemberDetail(card.dataset.member)));
   };
 
-  wireSectionBar();
   const searchEl = $("#rosterSearch");
   if (searchEl) {
     searchEl.value = rosterQuery;
@@ -1417,6 +1448,7 @@ const FILTER_EMOJI = {
   trial: "\u{1F9EA}", // 🧪
   frozen: "\u2744\uFE0F", // ❄️
   trainers: "\u{1F3CB}\uFE0F", // 🏋️
+  unsorted: "\u2754", // ❔
 };
 
 function memberAvatar(m, st) {
@@ -1634,7 +1666,7 @@ function openMemberModal(id = null) {
       ${trainerPortalOn() && store.all("trainers").length ? `<div class="field-wrapper">
         <select name="trainerId" class="dp-field">
           <option value="">بدون / None</option>
-          ${store.all("trainers").map((tr) => `<option value="${escapeHtml(tr.id)}" ${tr.id === m?.trainerId ? "selected" : ""}>${escapeHtml(tr.name)}</option>`).join("")}
+          ${store.here("trainers", { shared: true, section: m ? "" : section() }).map((tr) => `<option value="${escapeHtml(tr.id)}" ${tr.id === m?.trainerId ? "selected" : ""}>${escapeHtml(tr.name)}</option>`).join("")}
         </select>
         <label>سجّل عن طريق المدرب</label>
       </div>` : ""}
@@ -1935,14 +1967,14 @@ function printMemberCard(m) {
 
 function printMonthlyReport(offset = reportOffset) {
   const base = reportMonth(offset);
-  const s = monthSummary(store.all("ledger"), offset);
+  const s = monthSummary(store.here("ledger"), offset);
   const rows = s.rows.sort((a, b) => a.date - b.date);
   const money = (n) => `${n < 0 ? "-" : ""}$${Math.abs(Number(n)).toFixed(2)}`;
   const line = (name, x) => `<div class="sub">${name}إيرادات: ${money(x.revenue)} · مصروفات: ${money(x.expenses)} · صافي: ${money(x.net)}</div>`;
   const groups = (title, list) => `<table><thead><tr><th>${title}</th><th></th></tr></thead><tbody>${list.map(([key, amount]) =>
     `<tr><td>${escapeHtml(categoryName(key)[1])}</td><td dir="ltr">${money(amount)}</td></tr>`).join("") || `<tr><td colspan="2">لا يوجد</td></tr>`}</tbody></table><br>`;
   openPrintWindow(`تقرير ${gymName()}`, `
-    <h1>${escapeHtml(gymName())} — تقرير ${base.getMonth() + 1}/${base.getFullYear()}</h1>
+    <h1>${escapeHtml(gymName())} — ${section() ? `${sectionTitle()} — ` : ""}تقرير ${base.getMonth() + 1}/${base.getFullYear()}</h1>
     ${line("", s)}${line("الشهر السابق — ", s.previous)}
     ${groups("الإيرادات حسب التصنيف", s.revenueBy)}${groups("المصروفات حسب التصنيف", s.expenseBy)}
     <table><thead><tr><th>التاريخ</th><th>البيان</th><th>التصنيف</th><th>الدفع</th><th>المبلغ</th></tr></thead><tbody>
@@ -1992,19 +2024,19 @@ function downloadCSV(filename, headers, rows) {
 function exportCSVs() {
   const today = new Date().toISOString().slice(0, 10);
   const plans = i18n.t.plans;
-  const members = store.all("members");
+  const members = store.here("members");
   downloadCSV(`members-${today}.csv`,
     ["id", "name", "phone", "plan", "joinDate", "expiresAt", "status", "due", "trainer", ...(splitOn() ? ["section"] : [])],
     members.map((m) => [m.id, m.name, m.phone || "", String(plans[m.plan] || m.plan),
       m.joinDate ? new Date(m.joinDate).toISOString().slice(0, 10) : "",
       m.expiresAt ? new Date(m.expiresAt).toISOString().slice(0, 10) : "", effStatus(m),
       Number(m.dueAmount) || 0, store.get("trainers", m.trainerId)?.name || "", ...(splitOn() ? [SECTIONS[m.gender] || ""] : [])]));
-  const ledger = store.all("ledger");
+  const ledger = store.here("ledger"), sectionOfRow = store.ledgerSections();
   // A second instant download can be swallowed by the browser — stagger it.
   setTimeout(() => downloadCSV(`ledger-${today}.csv`,
-    ["id", "date", "type", "category", "method", "amount", "description"],
+    ["id", "date", "type", "category", "method", "amount", "description", ...(splitOn() ? ["section"] : [])],
     ledger.map((l) => [l.id, l.date ? new Date(l.date).toISOString().slice(0, 10) : "",
-      l.type, categoryName(l.category)[1], METHODS[l.method] || "", Number(l.amount) || 0, l.description || ""])), 350);
+      l.type, categoryName(l.category)[1], METHODS[l.method] || "", Number(l.amount) || 0, l.description || "", ...(splitOn() ? [SECTIONS[sectionOfRow(l)] || ""] : [])])), 350);
   showToast("CSV exported / تم تصدير جداول الأعضاء والمالية");
 }
 
@@ -2094,7 +2126,7 @@ function openRenewModal(id) {  const m = store.get("members", id);
    invoice is auto-deducted and moved to the Ledger.
    ============================================================ */
 function viewHardware() {
-  const devices = store.all("devices");
+  const devices = store.here("devices", { shared: true });
   const pending = devices.filter((d) => d.maintenanceStatus !== "completed");
   const done = devices.filter((d) => d.maintenanceStatus === "completed");
   const invoiced = done.reduce((s, d) => s + Number(d.cost || 0), 0);
@@ -2182,6 +2214,7 @@ function openDeviceModal(id = null) {
         <input name="issue" maxlength="160" value="${escapeHtml(d?.issue || "")}" class="dp-field mt-1" placeholder="السير بده تغيير" /></div>
       <div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">تكلفة التصليح ($) / Repair cost</label>
         <input name="cost" type="number" min="0" step="0.5" value="${d ? Number(d.cost) || 0 : ""}" class="dp-field mt-1" placeholder="0" /></div>
+      ${sectionField(d ? d.gender : section())}
       <div class="flex gap-3 pt-1">
         ${d ? `<button type="button" data-del class="btn-alert flex-1">${t.delete}</button>` : ""}
         <button type="submit" class="btn-primary flex-1">${t.save}</button>
@@ -2190,7 +2223,7 @@ function openDeviceModal(id = null) {
   $("#deviceForm", mod.el).addEventListener("submit", (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const data = { name: sanitizeName(String(fd.get("name") || "")), issue: String(fd.get("issue") || "").trim(), cost: Number(fd.get("cost")) || 0 };
+    const data = { name: sanitizeName(String(fd.get("name") || "")), issue: String(fd.get("issue") || "").trim(), cost: Number(fd.get("cost")) || 0, ...sectionOf(fd) };
     if (!data.name) { showToast("اكتب اسم الجهاز / Enter a device name", "err"); return; }
     const saved = d ? store.update("devices", id, data) : store.insert("devices", { ...data, maintenanceStatus: "in-repair" });
     if (!saved) return; // access gate opened
@@ -2215,6 +2248,7 @@ function markRepaired(d) {
       description: `Repair: ${d.name}`,
       category: "maintenance",
       method: "cash",
+      ...(splitOn() ? { gender: d.gender || "" } : {}),
       date: Date.now(),
     });
     // null = the access gate refused the write (read-only / locked)
@@ -2240,7 +2274,8 @@ let ledgerShown = 15;     // rows visible; "Show more" adds 15
 function viewLedger() {
   // Selected month (offset from current month)
   const base = new Date(); base.setDate(1); base.setHours(0, 0, 0, 0); base.setMonth(base.getMonth() + (ledgerOffset || 0));
-  const ledgerAll = store.all("ledger");
+  const everyRow = store.all("ledger"); // what a trainer or a bill was already paid
+  const ledgerAll = store.here("ledger");
   const s = monthSummary(ledgerAll, ledgerOffset || 0);
   const ledger = s.rows;
 
@@ -2260,19 +2295,19 @@ function viewLedger() {
   }
 
   // ---- What has to be paid now: salaries and fixed bills (current real month) ----
-  const due = store.all("trainers").filter((t) => !trainerStatus(t).active && !trainerStatus(t).ended);
-  const dueTotal = due.reduce((sum, t) => sum + salaryOwed(t, ledgerAll).amount, 0);
+  const due = store.here("trainers").filter((t) => !trainerStatus(t).active && !trainerStatus(t).ended);
+  const dueTotal = due.reduce((sum, t) => sum + salaryOwed(t, everyRow).amount, 0);
   const dueBanner = due.length ? `
     <div class="bg-alert/10 border border-alert/40 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
         <p class="font-headline text-sm text-alert uppercase tracking-wide">⏰ Salaries due / رواتب مستحقة</p>
-        <p class="text-xs text-muted mt-1" dir="rtl">${due.map((t) => `${escapeHtml(t.name)} (${fmt.money(salaryOwed(t, ledgerAll).amount)})`).join(" · ")} — الإجمالي بعد خصم السلف: ${fmt.money(dueTotal)}</p>
+        <p class="text-xs text-muted mt-1" dir="rtl">${due.map((t) => `${escapeHtml(t.name)} (${fmt.money(salaryOwed(t, everyRow).amount)})`).join(" · ")} — الإجمالي بعد خصم السلف: ${fmt.money(dueTotal)}</p>
       </div>
       <button id="payAllBtn" class="shrink-0 bg-primary text-black font-headline font-bold uppercase tracking-widest text-xs px-4 py-2.5 rounded-xl hover:bg-white active:scale-95 transition-all">دفع الكل / Pay all</button>
     </div>` : "";
 
-  const unpaid = unpaidBills(store.all("bills"), ledgerAll);
-  const owing = debtors(store.all("members"));
+  const unpaid = unpaidBills(store.here("bills"), everyRow);
+  const owing = debtors(store.here("members"));
   const debtTotal = owing.reduce((sum, m) => sum + Number(m.dueAmount), 0);
   const balance = totals(ledgerAll).net;
 
@@ -2318,6 +2353,7 @@ function viewLedger() {
     </button>`;
 
   screen.innerHTML = `
+  ${sharedNote()}
   ${dueBanner}
 
   <!-- Month selector -->
@@ -2477,6 +2513,7 @@ function viewLedger() {
 
   ${sectionSummary(ledger, `شهر ${base.getMonth() + 1}/${base.getFullYear()}`)}`;
 
+  wireSectionBar(screen);
   $("#ledPrev").onclick = () => { ledgerOffset = (ledgerOffset || 0) - 1; ledgerShown = 15; viewLedger(); };
   $("#ledNext").onclick = () => { ledgerOffset = Math.min(0, (ledgerOffset || 0) + 1); ledgerShown = 15; viewLedger(); };
   $("#ledJump").onchange = (e) => { ledgerOffset = Number(e.target.value); ledgerShown = 15; viewLedger(); };
@@ -2502,7 +2539,7 @@ function viewLedger() {
   screen.querySelectorAll("[data-pay-bill]").forEach((b) => {
     b.onclick = () => {
       const bill = store.get("bills", b.dataset.payBill);
-      if (bill) openTxModal(null, { type: "expense", amount: bill.amount, description: bill.name, category: bill.category, billId: bill.id });
+      if (bill) openTxModal(null, { type: "expense", amount: bill.amount, description: bill.name, category: bill.category, billId: bill.id, gender: bill.gender || "" });
     };
   });
   screen.querySelectorAll("[data-collect]").forEach((b) => { b.onclick = () => openCollectModal(b.dataset.collect); });
@@ -2567,7 +2604,7 @@ function openCollectModal(memberId) {
 
 // Rent, electricity, internet… The page reminds the owner until each is paid.
 function openBillsModal() {
-  const bills = store.all("bills");
+  const bills = store.here("bills");
   const cats = Object.keys(CATEGORIES.expense).filter((c) => !AUTO_CATEGORIES.includes(c));
   const mod = openModal(`
     <h3 class="font-headline font-bold text-lg mb-1">🧾 مصاريف ثابتة كل شهر</h3>
@@ -2587,6 +2624,7 @@ function openBillsModal() {
         <div><label class="${FIELD_LABEL}">يوم الدفع</label><input name="day" type="number" min="1" max="31" value="1" required class="dp-field mt-1" dir="ltr"/></div>
       </div>
       <div><label class="${FIELD_LABEL}">التصنيف</label><select name="category" class="dp-field mt-1">${cats.map((c) => `<option value="${c}">${categoryName(c)[1]}</option>`).join("")}</select></div>
+      ${sectionField(section())}
       <button type="submit" class="btn-primary">إضافة / Add</button>
     </form>`);
   $("#billForm", mod.el).addEventListener("submit", (e) => {
@@ -2594,7 +2632,7 @@ function openBillsModal() {
     const fd = new FormData(e.target);
     const name = String(fd.get("name")).trim();
     if (!name) return;
-    if (!store.insert("bills", { name, amount: Number(fd.get("amount")), day: Number(fd.get("day")) || 1, category: fd.get("category") })) return;
+    if (!store.insert("bills", { name, amount: Number(fd.get("amount")), day: Number(fd.get("day")) || 1, category: fd.get("category"), ...sectionOf(fd) })) return;
     mod.close();
     openBillsModal();
   });
@@ -2836,9 +2874,7 @@ function openTrainerForm(id = null) {
         <input name="contractEnd" type="date" value="${cur?.contractEnd ? iso(cur.contractEnd) : iso(Date.now() + 30 * 86400000)}" class="dp-field mt-1"/></div>
       <div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">Phone (optional)</label>
         <input name="phone" dir="ltr" value="${cur ? escapeHtml(cur.phone || "") : ""}" class="dp-field mt-1" /></div>
-      ${splitOn() ? `<div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">القسم</label>
-        <select name="gender" class="dp-field mt-1"><option value="">القسمين</option>
-          ${Object.entries(SECTIONS).map(([k, n]) => `<option value="${k}" ${k === cur?.gender ? "selected" : ""}>${n}</option>`).join("")}</select></div>` : ""}
+      ${sectionField(cur ? cur.gender : section(), "القسمين")}
       <div class="flex gap-3 pt-2">
         <button type="button" data-close class="flex-1 py-3 rounded-xl border border-outline-variant text-muted font-bold uppercase text-sm pressable">${t.cancel}</button>
         <button type="submit" class="flex-1 py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.save}</button>
@@ -2854,7 +2890,7 @@ function openTrainerForm(id = null) {
       name,
       salary: sanitizeAmount(fd.get("salary")),
       phone: sanitizePhone(fd.get("phone")),
-      ...(fd.has("gender") ? { gender: fd.get("gender") } : {}),
+      ...sectionOf(fd),
     };
     const sd = fd.get("startedAt");
     if (sd) data.startedAt = new Date(`${sd}T00:00:00`).getTime();
@@ -2974,6 +3010,7 @@ function openTxModal(id = null, preset = {}) {
         <input name="date" type="date" required value="${isoDay(cur.date)}" max="${isoDay(Date.now())}" class="dp-field mt-1" /></div>
       <div><label class="${FIELD_LABEL}">${t.description}</label>
         <input name="description" required maxlength="160" value="${escapeHtml(cur.description || "")}" class="dp-field mt-1" placeholder="بيع مكملات…" /></div>
+      ${cur.memberId || cur.trainerId ? "" : sectionField("gender" in cur ? cur.gender : row ? "" : section())}
       <div class="flex gap-3 pt-2">
         ${row ? `<button type="button" data-del class="btn-alert flex-1">${t.delete}</button>` : `<button type="button" data-close class="btn-secondary flex-1">${t.cancel}</button>`}
         <button type="submit" class="btn-primary flex-1">${t.save}</button>
@@ -3000,6 +3037,7 @@ function openTxModal(id = null, preset = {}) {
     const data = {
       type: el.type.value, amount: Number(el.amount.value), category: el.category.value, method: el.method.value, description,
       date: row && day === isoDay(row.date) ? row.date : dayToTs(day),
+      ...(el.gender ? { gender: el.gender.value } : {}),
     };
     const saved = row ? store.update("ledger", id, data) : store.insert("ledger", { ...data, ...(preset.billId ? { billId: preset.billId } : {}) });
     if (!saved) return; // access gate opened
@@ -3034,17 +3072,11 @@ const STMT_BY = {
   section: ["القسم", null, (k) => SECTIONS[k] || "بدون قسم"],
   day: ["اليوم", (l) => isoDay(l.date), (k) => k],
 };
-// A payment belongs to its member's section, a salary to its trainer's.
-function sectionOfRow() {
-  const of = new Map([...store.all("trainers"), ...store.all("members")].map((x) => [x.id, x.gender || ""]));
-  return (l) => of.get(l.memberId || l.trainerId) || "";
-}
-
 /** What each section brought in, then the whole gym's total, expenses and profit. */
 function sectionSummary(rows, title) {
-  if (!splitOn()) return "";
-  const of = sectionOfRow(), t = totals(rows);
-  const income = (s) => totals(rows.filter((l) => (SECTIONS[of(l)] ? of(l) : "") === s)).revenue;
+  if (!splitOn() || section()) return "";
+  const of = store.ledgerSections(), t = totals(rows);
+  const income = (s) => totals(rows.filter((l) => of(l) === s)).revenue;
   const line = (name, value, cls = "") => `
     <div class="flex justify-between items-center gap-3 py-3 border-t border-outline-variant/50 ${cls}"><span>${name}</span><b dir="ltr" class="tabular-nums">${fmt.money(value)}</b></div>`;
   const rest = income("");
@@ -3053,11 +3085,47 @@ function sectionSummary(rows, title) {
     <h3 class="font-headline font-bold text-lg mb-2">👨👩 ملخّص الشباب والبنات — ${title}</h3>
     ${line("إيرادات الشباب", income("male"))}
     ${line("إيرادات البنات", income("female"))}
-    ${rest ? line("إيرادات بدون قسم (ثلاجة، بيع، دخل آخر، أعضاء غير مصنّفين)", rest, "text-muted") : ""}
+    ${rest ? line("إيرادات مشتركة أو بدون قسم", rest, "text-muted") : ""}
     ${line("مجموع الإيرادات", t.revenue, "text-base")}
     ${line("المصاريف", -t.expenses, "text-alert")}
     ${line(t.net >= 0 ? "صافي الربح" : "خسارة", t.net, `text-xl ${t.net >= 0 ? "" : "text-alert"}`)}
   </section>`;
+}
+
+const stmtChip = (attr, key, name, active) => `<button type="button" class="dp-chip shrink-0 ${active ? "dp-chip-active" : ""}" data-${attr}="${key}">${name}</button>`;
+function periodBar(st, label) {
+  return `
+    <div class="bg-surface-container cyber-border rounded-lg p-3 flex flex-col gap-3">
+      <div class="flex flex-wrap gap-2">${Object.entries(PERIODS).map(([k, n]) => stmtChip("period", k, n, st.kind === k)).join("")}</div>
+      ${st.kind === "custom" ? `
+      <div class="grid grid-cols-2 gap-3">
+        <label class="text-xs text-muted">من <input id="stmtFrom" type="date" class="dp-field mt-1" value="${isoDay(st.from)}"/></label>
+        <label class="text-xs text-muted">إلى <input id="stmtTo" type="date" class="dp-field mt-1" value="${isoDay(st.to)}"/></label>
+      </div>` : `
+      <div class="flex items-center justify-between">
+        <button id="stmtPrev" aria-label="الفترة السابقة" class="p-2 min-w-[44px] text-muted hover:text-primary"><span class="material-symbols-outlined">chevron_right</span></button>
+        <b id="stmtLabel" class="text-center">${label}</b>
+        <button id="stmtNext" aria-label="الفترة التالية" class="p-2 min-w-[44px] text-muted hover:text-primary ${st.offset >= 0 ? "invisible" : ""}"><span class="material-symbols-outlined">chevron_left</span></button>
+      </div>`}
+    </div>`;
+}
+function wirePeriodBar(st, go) {
+  screen.querySelectorAll("[data-period]").forEach((b) => {
+    b.onclick = () => {
+      if (b.dataset.period === "custom") { // start from the days on screen
+        const now = periodBounds(st.kind, st.offset, Date.now(), st.from, st.to);
+        Object.assign(stmt, { from: now.start, to: now.end - 1 });
+      }
+      go({ kind: b.dataset.period, offset: 0, open: new Set() });
+    };
+  });
+  if ($("#stmtPrev")) {
+    $("#stmtPrev").onclick = () => go({ offset: st.offset - 1 });
+    $("#stmtNext").onclick = () => go({ offset: Math.min(0, st.offset + 1) });
+  } else {
+    $("#stmtFrom").onchange = (e) => { if (e.target.value) go({ from: new Date(`${e.target.value}T12:00:00`).getTime() }); };
+    $("#stmtTo").onchange = (e) => { if (e.target.value) go({ to: new Date(`${e.target.value}T12:00:00`).getTime() }); };
+  }
 }
 
 function stmtData() {
@@ -3066,10 +3134,10 @@ function stmtData() {
   const days = Math.round((period.end - period.start) / 86400000);
   const back = (n) => { const d = new Date(period.start); d.setDate(d.getDate() - n); return d.getTime(); };
   const previous = stmt.kind === "custom" ? { start: back(days), end: period.start } : periodBounds(stmt.kind, stmt.offset - 1, now);
-  if (stmt.by === "section" && !splitOn()) stmt.by = "source"; // turned off on another device
+  if (stmt.by === "section" && (!splitOn() || section())) stmt.by = "source"; // one section, or turned off on another device
   const [, ownKey, nameOf] = STMT_BY[stmt.by];
-  const keyOf = stmt.by === "section" ? sectionOfRow() : ownKey;
-  const s = statement(store.all("ledger"), period, previous, now, keyOf || undefined);
+  const keyOf = stmt.by === "section" ? store.ledgerSections() : ownKey;
+  const s = statement(store.here("ledger"), period, previous, now, keyOf || undefined);
   if (stmt.by === "day") { // a calendar: newest day first, and only this period's days
     for (const k of ["revenueLines", "expenseLines"]) s[k] = s[k].filter((x) => x.rows.length).sort((x, y) => (x.key < y.key ? 1 : -1));
   }
@@ -3086,7 +3154,7 @@ function viewStatement() {
     if (!pct) return "";
     return `<span dir="ltr" class="text-[11px] ${(pct > 0) === upIsGood ? "text-primary" : "text-alert"}">${pct > 0 ? "▲" : "▼"} ${Math.abs(pct)}%</span>`;
   };
-  const section = (type, title, icon, total, before, lines, color, bar) => `
+  const side = (type, title, icon, total, before, lines, color, bar) => `
     <section class="bg-surface cyber-border rounded-lg overflow-hidden">
       <div class="p-4 flex items-center justify-between gap-3 bg-surface-container">
         <h3 class="font-headline font-bold text-lg">${icon} ${title}</h3>
@@ -3116,30 +3184,18 @@ function viewStatement() {
     </section>`;
 
   const ledger = store.all("ledger");
-  const debts = debtors(store.all("members")).reduce((t, m) => t + Number(m.dueAmount), 0);
-  const salaries = store.all("trainers").filter((t) => !trainerStatus(t).active && !trainerStatus(t).ended)
+  const debts = debtors(store.here("members")).reduce((t, m) => t + Number(m.dueAmount), 0);
+  const salaries = store.here("trainers").filter((t) => !trainerStatus(t).active && !trainerStatus(t).ended)
     .reduce((t, x) => t + salaryOwed(x, ledger).amount, 0);
-  const bills = unpaidBills(store.all("bills"), ledger).reduce((t, b) => t + (Number(b.amount) || 0), 0);
+  const bills = unpaidBills(store.here("bills"), ledger).reduce((t, b) => t + (Number(b.amount) || 0), 0);
   const row = (name, value, cls = "") => `<div class="flex justify-between gap-3 py-2.5 border-t border-outline-variant/50 ${cls}"><span>${name}</span>${money(value)}</div>`;
-  const chip = (attr, key, name, active) => `<button type="button" class="dp-chip shrink-0 ${active ? "dp-chip-active" : ""}" data-${attr}="${key}">${name}</button>`;
 
   screen.innerHTML = `
   <div dir="rtl" class="flex flex-col gap-4 font-arabic">
     <button id="stmtBack" class="self-start text-muted hover:text-primary text-sm flex items-center gap-1 min-h-[44px]"><span class="material-symbols-outlined">arrow_forward</span> المالية</button>
+    ${sharedNote()}
 
-    <div class="bg-surface-container cyber-border rounded-lg p-3 flex flex-col gap-3">
-      <div class="flex flex-wrap gap-2">${Object.entries(PERIODS).map(([k, n]) => chip("period", k, n, stmt.kind === k)).join("")}</div>
-      ${stmt.kind === "custom" ? `
-      <div class="grid grid-cols-2 gap-3">
-        <label class="text-xs text-muted">من <input id="stmtFrom" type="date" class="dp-field mt-1" value="${isoDay(stmt.from)}"/></label>
-        <label class="text-xs text-muted">إلى <input id="stmtTo" type="date" class="dp-field mt-1" value="${isoDay(stmt.to)}"/></label>
-      </div>` : `
-      <div class="flex items-center justify-between">
-        <button id="stmtPrev" aria-label="الفترة السابقة" class="p-2 min-w-[44px] text-muted hover:text-primary"><span class="material-symbols-outlined">chevron_right</span></button>
-        <b id="stmtLabel" class="text-center">${label}</b>
-        <button id="stmtNext" aria-label="الفترة التالية" class="p-2 min-w-[44px] text-muted hover:text-primary ${stmt.offset >= 0 ? "invisible" : ""}"><span class="material-symbols-outlined">chevron_left</span></button>
-      </div>`}
-    </div>
+    ${periodBar(stmt, label)}
 
     <section class="bg-surface cyber-border rounded-lg p-5 text-center border-t-2 ${s.net >= 0 ? "border-t-primary" : "border-t-alert"}">
       <p class="text-sm text-muted">${s.net >= 0 ? "صافي الربح" : "خسارة"}</p>
@@ -3154,11 +3210,11 @@ function viewStatement() {
       <button id="stmtCsv" class="btn-secondary min-h-[48px]">📄 Excel</button>
     </div>
 
-    <div class="flex flex-wrap items-center gap-2"><span class="text-xs text-muted">اعرضها حسب:</span>${Object.entries(STMT_BY).filter(([k]) => k !== "section" || splitOn()).map(([k, [n]]) => chip("by", k, n, stmt.by === k)).join("")}</div>
+    <div class="flex flex-wrap items-center gap-2"><span class="text-xs text-muted">اعرضها حسب:</span>${Object.entries(STMT_BY).filter(([k]) => k !== "section" || (splitOn() && !section())).map(([k, [n]]) => stmtChip("by", k, n, stmt.by === k)).join("")}</div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-      ${section("revenue", "الإيرادات", "💰", s.revenue, s.previous.revenue, s.revenueLines, "text-primary", "bg-primary")}
-      ${section("expense", "المصاريف", "💸", s.expenses, s.previous.expenses, s.expenseLines, "text-alert", "bg-alert")}
+      ${side("revenue", "الإيرادات", "💰", s.revenue, s.previous.revenue, s.revenueLines, "text-primary", "bg-primary")}
+      ${side("expense", "المصاريف", "💸", s.expenses, s.previous.expenses, s.expenseLines, "text-alert", "bg-alert")}
       <section class="bg-surface cyber-border rounded-lg p-4 text-sm">
         <h3 class="font-headline font-bold text-lg mb-2">🏦 حركة الرصيد</h3>
         ${row("الرصيد بأول الفترة", s.opening)}${row("دخل", s.revenue, "text-primary")}${row("طلع", -s.expenses, "text-alert")}${row("الرصيد بآخر الفترة", s.closing, "font-bold text-base")}
@@ -3173,24 +3229,10 @@ function viewStatement() {
   </div>`;
 
   const go = (patch) => { Object.assign(stmt, patch); viewStatement(); };
+  wireSectionBar(screen);
   $("#stmtBack").onclick = () => show("ledger");
-  screen.querySelectorAll("[data-period]").forEach((b) => {
-    b.onclick = () => {
-      if (b.dataset.period === "custom") { // start from the days on screen
-        const now = periodBounds(stmt.kind, stmt.offset, Date.now(), stmt.from, stmt.to);
-        Object.assign(stmt, { from: now.start, to: now.end - 1 });
-      }
-      go({ kind: b.dataset.period, offset: 0, open: new Set() });
-    };
-  });
+  wirePeriodBar(stmt, go);
   screen.querySelectorAll("[data-by]").forEach((b) => { b.onclick = () => go({ by: b.dataset.by, open: new Set() }); });
-  if ($("#stmtPrev")) {
-    $("#stmtPrev").onclick = () => go({ offset: stmt.offset - 1 });
-    $("#stmtNext").onclick = () => go({ offset: Math.min(0, stmt.offset + 1) });
-  } else {
-    $("#stmtFrom").onchange = (e) => { if (e.target.value) go({ from: new Date(`${e.target.value}T12:00:00`).getTime() }); };
-    $("#stmtTo").onchange = (e) => { if (e.target.value) go({ to: new Date(`${e.target.value}T12:00:00`).getTime() }); };
-  }
   screen.querySelectorAll("[data-line]").forEach((d) => {
     d.ontoggle = () => { if (d.open) stmt.open.add(d.dataset.line); else stmt.open.delete(d.dataset.line); };
   });
@@ -3215,10 +3257,121 @@ function printStatement() {
       ${lines.map((x) => `<tr><td>${escapeHtml(nameOf(x.key))}</td>${money(x.amount)}${money(x.before)}</tr>`).join("") || `<tr><td colspan="3">لا يوجد</td></tr>`}
       <tr class="tot"><td>المجموع</td>${money(total)}${money(before)}</tr></tbody></table><br>`;
   openPrintWindow(`القائمة المالية ${escapeHtml(gymName())}`, `
-    <h1>${escapeHtml(gymName())} — القائمة المالية</h1><div class="sub">${label}</div>
+    <h1>${escapeHtml(gymName())} — القائمة المالية</h1><div class="sub">${section() ? `${sectionTitle()} · ` : ""}${label}</div>
     ${table("الإيرادات", s.revenueLines, s.revenue, s.previous.revenue)}${table("المصاريف", s.expenseLines, s.expenses, s.previous.expenses)}
     <table><tbody><tr class="tot"><td>صافي الربح</td>${money(s.net)}${money(s.previous.net)}</tr>
       <tr><td>الرصيد بأول الفترة</td>${money(s.opening)}<td></td></tr><tr><td>الرصيد بآخر الفترة</td>${money(s.closing)}<td></td></tr></tbody></table>`, 720);
+}
+
+/* ============================================================
+   SHEET — every movement in one table, like a spreadsheet, then each
+   section's money on its own and both together (opened from settings)
+   ============================================================ */
+const sheet = { kind: "month", offset: 0, from: Date.now(), to: Date.now(), section: "" };
+
+function sheetData() {
+  const split = splitOn(), only = split ? sheet.section : "";
+  const period = periodBounds(sheet.kind, sheet.offset, Date.now(), sheet.from, sheet.to);
+  const of = split ? store.ledgerSections() : () => "";
+  const s = statement(store.here("ledger", { section: only }), period, period);
+  let balance = s.opening;
+  const rows = [...s.rows].reverse().map((l) => { // oldest first, as in a notebook
+    balance += l.type === "expense" ? -Number(l.amount) : Number(l.amount);
+    return { l, balance: roundMoney(balance), section: of(l) };
+  });
+  const everyone = store.all("ledger").filter((l) => l.date >= period.start && l.date < period.end);
+  const parts = bySection(only ? s.rows : everyone, of), sums = bySection(everyone, of).totals;
+  const cols = !split ? [["all", "المبلغ"]] : only ? [[only, SECTIONS[only]]]
+    : [["male", "شباب"], ["female", "بنات"], ["", "مشترك"], ["all", "المجموع"]];
+  const last = period.end - 1, one = isoDay(period.start) === isoDay(last);
+  const label = one ? fmt.date(period.start) : `${fmt.date(period.start)} – ${fmt.date(last)}`;
+  // The three tables as plain cells; the screen, Excel and paper all use these.
+  const total = (type) => cols.map(([k]) => roundMoney(parts.totals[k]?.[type === "revenue" ? "in" : "out"] || 0));
+  const detail = (type) => parts[type].map((x) => [type === "revenue" ? SOURCE_NAMES[x.key] || categoryName(x.key)[1] : categoryName(x.key)[1], ...cols.map(([k]) => roundMoney(x[k] || 0))]);
+  const inAll = total("revenue"), outAll = total("expense");
+  const sum = (k, name) => { const t = sums[k] || { in: 0, out: 0 }; return [name, roundMoney(t.in), roundMoney(t.out), roundMoney(t.in - t.out)]; };
+  return {
+    split, label, rows, opening: roundMoney(s.opening), closing: roundMoney(s.closing), revenue: roundMoney(s.revenue), expenses: roundMoney(s.expenses),
+    detail: { head: ["البند", ...cols.map(([, n]) => n)], in: detail("revenue"), inAll, out: detail("expense"), outAll, net: inAll.map((v, i) => roundMoney(v - outAll[i])) },
+    final: split ? [sum("male", "الشباب"), sum("female", "البنات"), sum("", "مشترك أو بدون قسم"), sum("all", "المجموع مع بعض")] : [sum("all", "المجموع")],
+  };
+}
+
+function viewSheet() {
+  const d = sheetData();
+  const m = (n, cls = "") => `<td class="num ${cls || (n < 0 ? "text-alert" : "")}">${n ? `<span dir="ltr">${fmt.money(n)}</span>` : "—"}</td>`;
+  const line = (cells, cls = "", color = "") => `<tr class="${cls}"><td>${escapeHtml(cells[0])}</td>${cells.slice(1).map((n) => m(n, color)).join("")}</tr>`;
+  const title = (name) => `<h3 class="font-headline font-bold text-lg mb-2">${name}</h3>`;
+  const heading = (name) => `<tr class="dp-sheet-total"><td colspan="${d.detail.head.length}">${name}</td></tr>`;
+  screen.innerHTML = `
+  <div dir="rtl" class="flex flex-col gap-5 font-arabic">
+    <div>
+      <button id="sheetBack" class="text-muted hover:text-primary text-sm flex items-center gap-1 min-h-[44px]"><span class="material-symbols-outlined">arrow_forward</span> الإعدادات</button>
+      <h2 class="font-headline font-bold text-2xl">📒 المالية الكاملة</h2>
+    </div>
+    ${periodBar(sheet, d.label)}
+    ${d.split ? `<div class="flex flex-wrap items-center gap-2"><span class="text-xs text-muted">مالية:</span>${[["", "👥 الكل"], ["male", "👨 الشباب لحال"], ["female", "👩 البنات لحال"]].map(([k, n]) => stmtChip("only", k, n, sheet.section === k)).join("")}</div>` : ""}
+    <div class="grid grid-cols-3 gap-2">
+      <button id="sheetAdd" class="btn-primary min-h-[48px]">+ حركة</button>
+      <button id="sheetCsv" class="btn-secondary min-h-[48px]">📄 Excel</button>
+      <button id="sheetPrint" class="btn-secondary min-h-[48px]">🖨️ طباعة</button>
+    </div>
+
+    <section>${title("كل الحركات")}
+      <div class="dp-sheet"><table class="dp-table">
+        <thead><tr><th>التاريخ</th><th>البيان</th><th>التصنيف</th>${d.split ? "<th>القسم</th>" : ""}<th>الدفع</th><th class="num">داخل</th><th class="num">خارج</th><th class="num">الرصيد</th></tr></thead>
+        <tbody>
+          <tr class="dp-sheet-total"><td colspan="${d.split ? 7 : 6}">الرصيد بأول الفترة</td>${m(d.opening)}</tr>
+          ${d.rows.map(({ l, balance, section: s }) => `
+          <tr data-tx="${escapeHtml(l.id)}" class="cursor-pointer">
+            <td class="whitespace-nowrap">${fmt.date(l.date)}</td><td class="min-w-[160px]">${escapeHtml(l.description || "—")}</td>
+            <td class="whitespace-nowrap">${escapeHtml(categoryName(l.category)[1])}</td>${d.split ? `<td>${SECTIONS[s] || "مشترك"}</td>` : ""}<td>${METHODS[l.method] || "—"}</td>
+            ${l.type === "expense" ? `<td class="num">—</td>${m(Number(l.amount), "text-alert")}` : `${m(Number(l.amount), "text-volt")}<td class="num">—</td>`}${m(balance)}
+          </tr>`).join("") || `<tr><td colspan="${d.split ? 8 : 7}" class="text-center text-muted">ما في حركات بهالفترة</td></tr>`}
+          <tr class="dp-sheet-total"><td colspan="${d.split ? 5 : 4}">المجموع</td>${m(d.revenue, "text-volt")}${m(d.expenses, "text-alert")}${m(d.closing)}</tr>
+        </tbody></table></div>
+      <p class="text-[11px] text-muted mt-1">اضغط أي حركة لتعديلها أو حذفها. على الجوال اسحب الجدول يمين ويسار.</p>
+    </section>
+
+    <section>${title("الداخل والمصاريف بالتفصيل")}
+      <div class="dp-sheet"><table class="dp-table">
+        <thead><tr>${d.detail.head.map((h, i) => `<th class="${i ? "num" : ""}">${h}</th>`).join("")}</tr></thead>
+        <tbody>
+          ${heading("💰 داخل")}${d.detail.in.map((c) => line(c)).join("")}${line(["مجموع الداخل", ...d.detail.inAll], "dp-sheet-total", "text-volt")}
+          ${heading("💸 مصاريف")}${d.detail.out.map((c) => line(c)).join("")}${line(["مجموع المصاريف", ...d.detail.outAll], "dp-sheet-total", "text-alert")}
+          ${line(["الربح", ...d.detail.net], "dp-sheet-total")}
+        </tbody></table></div>
+    </section>
+
+    <section id="sheetFinal">${title(d.split ? "الحساب النهائي: كل قسم لحال، والمجموع" : "الحساب النهائي")}
+      <div class="dp-sheet"><table class="dp-table">
+        <thead><tr><th></th><th class="num">داخل</th><th class="num">مصاريف</th><th class="num">الربح</th></tr></thead>
+        <tbody>${d.final.map((c, i) => line(c, i === d.final.length - 1 ? "dp-sheet-total" : "")).join("")}</tbody></table></div>
+      ${d.split ? `<p class="text-[11px] text-muted mt-1">«مشترك» مثل الإيجار: مش محسوب على قسم لحاله، بس محسوب بالمجموع.</p>` : ""}
+    </section>
+  </div>`;
+
+  const go = (patch) => { Object.assign(sheet, patch); viewSheet(); };
+  wirePeriodBar(sheet, go);
+  $("#sheetBack").onclick = () => show("profile");
+  screen.querySelectorAll("[data-only]").forEach((b) => { b.onclick = () => go({ section: b.dataset.only }); });
+  screen.querySelectorAll("[data-tx]").forEach((r) => { r.onclick = () => openTxModal(r.dataset.tx); });
+  $("#sheetAdd").onclick = () => openTxModal(null, sheet.section ? { gender: sheet.section } : {});
+  const head = ["التاريخ", "البيان", "التصنيف", ...(d.split ? ["القسم"] : []), "الدفع", "داخل", "خارج", "الرصيد"];
+  const cells = d.rows.map(({ l, balance, section: s }) => [isoDay(l.date), l.description || "", categoryName(l.category)[1], ...(d.split ? [SECTIONS[s] || "مشترك"] : []), METHODS[l.method] || "",
+    l.type === "expense" ? "" : roundMoney(Number(l.amount)), l.type === "expense" ? roundMoney(Number(l.amount)) : "", balance]);
+  const gap = Array(d.split ? 4 : 3).fill("");
+  const totalRow = ["المجموع", ...gap, d.revenue, d.expenses, d.closing], openRow = ["الرصيد بأول الفترة", ...gap, "", "", d.opening];
+  const detailRows = [["داخل"], ...d.detail.in, ["مجموع الداخل", ...d.detail.inAll], ["مصاريف"], ...d.detail.out, ["مجموع المصاريف", ...d.detail.outAll], ["الربح", ...d.detail.net]];
+  const finalHead = ["الحساب النهائي", "داخل", "مصاريف", "الربح"];
+  $("#sheetCsv").onclick = () => downloadCSV(`finance-${isoDay(Date.now())}.csv`, head, [openRow, ...cells, totalRow, [], d.detail.head, ...detailRows, [], finalHead, ...d.final]);
+  $("#sheetPrint").onclick = () => {
+    const table = (h, rows) => `<table><thead><tr>${h.map((x) => `<th>${x}</th>`).join("")}</tr></thead><tbody>${rows.map((r) =>
+      `<tr class="${/^(المجموع|مجموع|الربح|الرصيد|داخل$|مصاريف$)/.test(r[0]) ? "tot" : ""}">${h.map((_, i) => `<td${typeof r[i] === "number" ? ' dir="ltr"' : ""}>${typeof r[i] === "number" ? r[i].toFixed(2) : escapeHtml(r[i] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table><br>`;
+    openPrintWindow(`المالية الكاملة ${escapeHtml(gymName())}`, `<h1>${escapeHtml(gymName())} — المالية الكاملة</h1>
+      <div class="sub">${sheet.section && d.split ? `قسم ${sheet.section === "male" ? "الشباب" : "البنات"} · ` : ""}${d.label} · المبالغ بالدولار</div>
+      ${table(head, [openRow, ...cells, totalRow])}${table(d.detail.head, detailRows)}${table(finalHead, d.final)}`, 900);
+  };
 }
 
 /* ============================================================
@@ -3241,8 +3394,8 @@ function viewReports() {
   const mEnd = next.getTime();
   const prevStart = (() => { const p = new Date(base); p.setMonth(base.getMonth() - 1); return p.getTime(); })();
 
-  const ledger = store.all("ledger");
-  const members = store.all("members");
+  const ledger = store.here("ledger");
+  const members = store.here("members");
   const inRange = (l) => l.date >= mStart && l.date < mEnd;
 
   const rev = ledger.filter((l) => l.type === "revenue" && inRange(l)).reduce((s, l) => s + Number(l.amount || 0), 0);
@@ -3426,6 +3579,12 @@ function viewProfile() {
       </div>
     </div>
 
+    ${splitOn() ? `<div class="flex flex-col gap-2"><p class="font-arabic text-sm" dir="rtl">اختر القسم اللي بدك تشتغل فيه:</p>${sectionBar()}</div>` : ""}
+    <button type="button" id="sheetRow" dir="rtl" class="w-full text-start bg-surface-container-high border border-primary rounded-xl p-4 flex items-center justify-between gap-3 active:scale-[0.98] transition-transform">
+      <span class="min-w-0"><b class="block font-arabic text-base">📒 المالية الكاملة</b><span class="block font-arabic text-xs text-muted mt-1">جدول مثل Excel: كل داخل وخارج ومصروف${splitOn() ? "، والشباب والبنات كل قسم لحال ومع بعض" : ""}</span></span>
+      <span class="material-symbols-outlined">chevron_left</span>
+    </button>
+
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <!-- Account Security -->
       <section class="cyber-card p-6 hover:bg-[#1a1a1a] transition-colors duration-300 rounded-lg">
@@ -3552,7 +3711,7 @@ function viewProfile() {
           <div class="flex items-center justify-between gap-4">
             <div>
               <p class="font-body text-sm font-medium text-on-surface uppercase tracking-wider">Men / Women / <span class="font-arabic normal-case">فصل الشباب عن البنات</span></p>
-              <p class="text-muted text-xs mt-1 font-arabic" dir="rtl">قسم للشباب وقسم للبنات: كل قسم بأعضائه وتجديداته لحاله</p>
+              <p class="text-muted text-xs mt-1 font-arabic" dir="rtl">قسم للشباب وقسم للبنات: كل قسم كأنه تطبيق لحاله: أعضاؤه ومدربينه وأجهزته وماليته</p>
             </div>
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
               <input id="splitToggle" ${splitOn() ? "checked" : ""} class="sr-only peer" type="checkbox" aria-label="فصل الشباب عن البنات / Separate men and women"/>
@@ -3801,10 +3960,12 @@ function viewProfile() {
   document.querySelectorAll(".lang-btn").forEach((b) =>
     b.addEventListener("click", () => { i18n.setLang(b.dataset.lang); paintLang(); }));
 
+  $("#sheetRow").onclick = () => show("sheet");
   $("#gymNameRow").onclick = openGymNameModal;
   $("#trainerPortalToggle").onchange = (e) => {
     if (!setTrainerPortal(e.target.checked)) e.target.checked = !e.target.checked;
   };
+  wireSectionBar(screen);
   $("#splitToggle").onchange = (e) => {
     if (!setSplit(e.target.checked)) e.target.checked = !e.target.checked;
   };

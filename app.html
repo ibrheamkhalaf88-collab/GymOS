@@ -46,7 +46,10 @@
     <button id="mProfileBtn" aria-label="الإعدادات / Settings" class="text-on-surface-variant hover:text-primary transition-colors active:scale-95 transition-transform p-2 rounded-full">
       <span class="material-symbols-outlined">settings</span>
     </button>
-    <span class="font-headline font-black tracking-tighter text-primary-fixed uppercase text-sm">DIGITAL PULSE</span>
+    <div class="flex items-center gap-2">
+      <span class="font-headline font-black tracking-tighter text-primary-fixed uppercase text-sm">DIGITAL PULSE</span>
+      <button type="button" data-section-badge aria-label="انتقل بين الشباب والبنات / Switch section" class="hidden bg-primary text-black font-arabic font-bold text-sm rounded-full px-3 min-h-[44px]"></button>
+    </div>
     <button id="mNotifBtn" aria-label="Notifications" class="relative text-primary-fixed active:scale-95 transition-transform p-2 rounded-full">
       <span class="material-symbols-outlined">notifications</span>
       <span id="notifDot" class="absolute top-2 right-2 w-2 h-2 bg-error rounded-full shadow-neon-alert hidden"></span>
@@ -82,6 +85,7 @@
         <h1 id="pageTitleEn" class="font-headline text-3xl font-bold text-primary tracking-tighter uppercase mb-0.5">DASHBOARD</h1>
         <p id="pageTitleAr" class="font-arabic text-sm text-muted" dir="rtl">الرئيسية</p>
       </div>
+      <button type="button" data-section-badge aria-label="انتقل بين الشباب والبنات / Switch section" class="hidden bg-primary text-black font-arabic font-bold text-sm rounded-full px-5 min-h-[44px]"></button>
       <div id="pageActions" class="flex items-center gap-3"></div>
     </div>
     <div id="screen" class="p-4 pb-28 md:p-8 flex-1 flex flex-col gap-5"></div>

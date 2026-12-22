@@ -1263,3 +1263,17 @@ select.dp-field {
   display: block;
   animation: fadeUp 0.18s var(--ease-out) both; /* reuses existing fadeUp keyframes */
 }
+
+/* Men / women split: each section has its own colour, so a glance tells which one is open. */
+body[data-section="male"] { --volt: #7cc8ff; --shadow-volt: 0 0 20px rgba(124, 200, 255, 0.25); }
+body[data-section="female"] { --volt: #ff9be0; --shadow-volt: 0 0 20px rgba(255, 155, 224, 0.25); }
+body:is([data-section="male"], [data-section="female"]) :is(.bg-primary, .bg-primary-fixed, .btn-primary, .btn-primary:hover) { background-color: var(--volt); }
+body:is([data-section="male"], [data-section="female"]) .text-primary-fixed { color: var(--volt) !important; }
+body:is([data-section="male"], [data-section="female"]) .border-primary { border-color: var(--volt); }
+
+/* The finance sheet: a spreadsheet grid that scrolls sideways on a phone. */
+.dp-sheet { overflow-x: auto; border: 1px solid var(--border); border-radius: 0.75rem; background: var(--surface); }
+.dp-sheet .dp-table th, .dp-sheet .dp-table td { padding: 0.65rem 0.75rem; border: 1px solid var(--border); }
+.dp-sheet .dp-table thead th { font-size: 0.8rem; letter-spacing: 0; }
+.dp-sheet .dp-sheet-total td { background: var(--surface-elevated); font-weight: 800; }
+.dp-sheet .text-volt { color: var(--volt); }

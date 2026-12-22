@@ -1,7 +1,7 @@
 // The sums on the money page and in the trainers' files.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { monthSummary, monthlyHistory, unpaidBills, salaryOwed, debtors, trainerStats, changePct, periodBounds, statement, fridgeAccount } from "../js/finance.js";
+import { bySection, monthSummary, monthlyHistory, unpaidBills, salaryOwed, debtors, trainerStats, changePct, periodBounds, statement, fridgeAccount } from "../js/finance.js";
 
 const at = (y, m, d) => new Date(y, m - 1, d, 12).getTime();
 const NOW = at(2026, 12, 20);
@@ -89,4 +89,16 @@ test("the fridge has its own account: sales, today's sales, stock and profit", (
     row("expense", 15, at(2026, 12, 2), { category: "fridge-stock" }), ...ledger,
   ];
   assert.deepEqual(fridgeAccount(rows, NOW), { sold: 20, today: 12, stock: 15, profit: 5 });
+});
+
+test("bySection: each section's items and sums, the shared ones apart, and all of them together", () => {
+  const r = (type, category, amount, s, description = "") => ({ type, category, amount, s, description });
+  const out = bySection([
+    r("revenue", "subscriptions", 30, "male", "Membership: A"), r("revenue", "subscriptions", 50, "female", "Membership: B"),
+    r("revenue", "fridge", 5, "female"), r("expense", "rent", 60, ""), r("expense", "salary", 20, "male"),
+  ], (l) => l.s);
+  assert.deepEqual(out.revenue[0], { type: "revenue", key: "new", all: 80, male: 30, female: 50 });
+  assert.deepEqual(out.expense.map((x) => [x.key, x.all]), [["rent", 60], ["salary", 20]]);
+  assert.deepEqual(out.totals, { all: { in: 85, out: 80 }, male: { in: 30, out: 20 }, female: { in: 55, out: 0 }, "": { in: 0, out: 60 } });
+  assert.deepEqual(bySection([], () => "").totals, { all: { in: 0, out: 0 } });
 });

@@ -521,6 +521,7 @@ export function sortMembers(list = []) {
 
 // ---------- Men / women sections (optional, `splitGender` setting) ----------
 export const SECTIONS = { male: "شباب", female: "بنات" };
+export const SECTION_KEY = "dp_section";
 /** Does a row belong to the chosen section? "" = everyone, "none" = not sorted yet. */
 export const inSection = (row, section) =>
   !section || (section === "none" ? !SECTIONS[row.gender] : row.gender === section);
@@ -547,12 +548,12 @@ function ensureXLSX() {
 }
 
 // One value per calendar day, oldest first; days with no visits count as 0.
-function checkinSeries(rows, days) {
+function checkinSeries(rows, days, field = "count") {
   const start = new Date(); start.setHours(0, 0, 0, 0);
   const totals = new Map();
   rows.forEach((c) => {
     const d = new Date(Number(c.date) || 0); d.setHours(0, 0, 0, 0);
-    totals.set(d.getTime(), (totals.get(d.getTime()) || 0) + (Number(c.count) || 0));
+    totals.set(d.getTime(), (totals.get(d.getTime()) || 0) + (Number(c[field]) || 0));
   });
   return Array.from({ length: days }, (_, i) => {
     const d = new Date(start); d.setDate(start.getDate() - (days - 1 - i));
@@ -691,9 +692,37 @@ export const store = {
     return this.get("settings", id) ? this.update("settings", id, { value }) : this.insert("settings", { id, value });
   },
 
+  /** The section this device is working in: "male", "female" or "" (everyone).
+   *  The split itself is the gym's setting; the section stays on the device, so
+   *  the phone at the women's desk keeps showing the women. */
+  section() {
+    const s = this.setting("splitGender") === true ? localStorage.getItem(SECTION_KEY) : "";
+    return SECTIONS[s] ? s : "";
+  },
+  /** Which section a money row belongs to: its member's or trainer's, and when
+   *  there is none (or they were deleted) the one it was recorded in. */
+  ledgerSections() {
+    const of = new Map([...this.all("trainers"), ...this.all("members")].map((x) => [x.id, x.gender || ""]));
+    return (l) => {
+      const s = of.get(l.memberId || l.trainerId) || l.gender;
+      return SECTIONS[s] ? s : "";
+    };
+  },
+  /** A collection as the current section sees it. Rows of the whole gym (rent, a
+   *  trainer for both) appear only with `shared`, so no sum counts them twice. */
+  here(col, { section = this.section(), shared = false } = {}) {
+    const rows = this.all(col);
+    if (!section) return rows;
+    const of = col === "ledger" ? this.ledgerSections() : (r) => (SECTIONS[r.gender] ? r.gender : "");
+    return rows.filter((r) => { const s = of(r); return s === section || (shared && !s); });
+  },
+
   insert(col, data, { autoLedger = true, method } = {}) {
     if (!requireWrite(`add ${col}`)) return null;
     const item = { id: uid(col[0]), createdAt: Date.now(), updatedAt: Date.now(), ...data };
+    if (["ledger", "devices", "bills"].includes(col) && !("gender" in data) && this.setting("splitGender") === true) {
+      item.gender = data.memberId || data.trainerId ? this.ledgerSections()(data) : this.section();
+    }
     const list = this.all(col);
     list.unshift(item);
     write(col, list);
@@ -724,8 +753,9 @@ export const store = {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const list = this.all("checkins");
     const row = list.find((c) => { const d = new Date(Number(c.date) || 0); d.setHours(0, 0, 0, 0); return d.getTime() === today.getTime(); });
-    if (row) { row.count = (Number(row.count) || 0) + 1; row.updatedAt = Date.now(); }
-    else list.push({ id: uid("c"), date: Date.now(), count: 1, createdAt: Date.now(), updatedAt: Date.now() });
+    const own = SECTIONS[member.gender] ? { [member.gender]: (Number(row?.[member.gender]) || 0) + 1 } : {};
+    if (row) Object.assign(row, own, { count: (Number(row.count) || 0) + 1, updatedAt: Date.now() });
+    else list.push({ id: uid("c"), date: Date.now(), count: 1, ...own, createdAt: Date.now(), updatedAt: Date.now() });
     write("checkins", list);
     return this.update("members", memberId, { checkins: (Number(member.checkins) || 0) + 1, lastCheckinAt: Date.now() });
   },
@@ -748,6 +778,12 @@ export const store = {
     const list = this.all(col);
     const item = list.find((x) => x.id === id);
     const filtered = list.filter((x) => x.id !== id);
+    // Their payments stay, and stay in their section.
+    if (["members", "trainers"].includes(col) && SECTIONS[item?.gender]) {
+      const mine = (l) => (l.memberId || l.trainerId) === id && l.gender !== item.gender;
+      const ledger = this.all("ledger");
+      if (ledger.some(mine)) write("ledger", ledger.map((l) => (mine(l) ? { ...l, gender: item.gender, updatedAt: Date.now() } : l)));
+    }
     const t = readTomb();
     t[col] = t[col] || {};
     t[col][id] = Date.now();
@@ -944,12 +980,12 @@ export const store = {
   getAuditLog: getAuditLog,
 
   // ---------- Derived stats ----------
-  /** `section` narrows the member counts; money, devices and check-ins (a daily
-   *  total, without names) are the whole gym's. */
+  /** One section's numbers, or everyone's. Check-ins are counted per section only
+   *  since the split learned to; older days have just the gym's total. */
   stats(section = "") {
-    const members = this.all("members").filter((m) => inSection(m, section));
-    const devices = this.all("devices");
-    const ledger = this.all("ledger");
+    const members = this.here("members", { section });
+    const devices = this.here("devices", { section, shared: true });
+    const ledger = this.here("ledger", { section });
     const checkins = this.all("checkins");
 
     const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
@@ -973,8 +1009,8 @@ export const store = {
       revenueGrowthPct: Math.round(growth * 10) / 10,
       totalRevenue: ledger.filter((l) => l.type === "revenue").reduce((s, l) => s + Number(l.amount || 0), 0),
       totalExpenses: ledger.filter((l) => l.type === "expense").reduce((s, l) => s + Number(l.amount || 0), 0),
-      checkins7: checkinSeries(checkins, 7),
-      checkins30: checkinSeries(checkins, 30),
+      checkins7: checkinSeries(checkins, 7, section || "count"),
+      checkins30: checkinSeries(checkins, 30, section || "count"),
     };
   },
 };

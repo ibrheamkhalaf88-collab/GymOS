@@ -231,7 +231,48 @@ test("sections: counts follow the chosen section, and members not sorted yet are
   const add = (name, o) => store.insert("members", { name, status: "active", expiresAt: Date.now() + 5 * DAY, ...o });
   add("Ali", { gender: "male" }); add("Sara", { gender: "female" }); add("Old");
   const active = (s) => store.stats(s).activeMembers;
-  assert.deepEqual([active(), active("male"), active("female"), active("none")], [3, 1, 1, 1]);
+  assert.deepEqual([active(), active("male"), active("female")], [3, 1, 1]);
   assert.equal(inSection({}, "male"), false);
   assert.equal(inSection({ gender: "x" }, "none"), true, "an unknown value still shows up somewhere");
+});
+
+test("sections: money, devices, bills and visits belong to one section, and the two plus the shared make the total", () => {
+  link.installCodeLicence(record("AAA444"), { login: true });
+  store.saveSetting("splitGender", true);
+  const enter = (s) => localStorage.setItem("dp_section", s);
+  const net = (s) => store.here("ledger", { section: s }).reduce((t, l) => t + (l.type === "expense" ? -l.amount : l.amount), 0);
+  const member = (name, gender, paidAmount) => store.insert("members", { name, gender, paidAmount, status: "active", expiresAt: Date.now() + 5 * DAY });
+  const tx = (type, amount, o) => store.insert("ledger", { type, amount, description: "x", date: Date.now(), ...o });
+
+  enter("female");
+  const sara = member("Sara", "female", 50);
+  member("Ali", "male", 30); // added from the women's side by mistake: still the men's money
+  tx("revenue", 5);                    // the women's fridge
+  tx("expense", 100, { gender: "" });  // rent for both
+  store.insert("devices", { name: "Bike" });
+  store.insert("bills", { name: "Net", amount: 9 });
+  assert.deepEqual([net("female"), net("male"), net("")], [55, 30, -15]);
+  assert.equal(store.stats("female").totalRevenue, 55);
+
+  enter("male");
+  assert.deepEqual(["devices", "bills", "members"].map((c) => store.here(c).length), [0, 0, 1]);
+  store.recordCheckin(sara.id);
+  assert.deepEqual([store.stats("female").checkins7[6], store.stats("male").checkins7[6], store.stats().checkins7[6]], [1, 0, 1]);
+
+  store.remove("members", sara.id);
+  assert.equal(net("female"), 55, "a deleted member's payments stay in her section");
+  store.insert("trainers", { name: "Both", gender: "" });
+  assert.deepEqual([store.here("trainers").length, store.here("trainers", { shared: true }).length], [0, 1]);
+
+  store.saveSetting("splitGender", false);
+  assert.equal(store.here("devices").length, 1, "split off: everything is together again");
+});
+
+test("sections: payments recorded before the split keep their section when the member is deleted", () => {
+  link.installCodeLicence(record("AAA555"), { login: true });
+  const m = store.insert("members", { name: "Old", paidAmount: 20, status: "active", expiresAt: Date.now() + DAY });
+  store.saveSetting("splitGender", true);
+  store.update("members", m.id, { gender: "male" });
+  store.remove("members", m.id);
+  assert.equal(store.here("ledger", { section: "male" }).length, 1);
 });
