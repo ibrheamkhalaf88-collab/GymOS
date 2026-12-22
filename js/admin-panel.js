@@ -6,33 +6,16 @@
 // ============================================================
 
 import { appConfig } from './config.js';
-import { demoUsersAll, demoUsersSave, findDemoUser, demoAll as demoCodesAll } from './db.js';
+import { csvCell } from './validate.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // ---------- Auth guard: MUST be the first executable code ----------
 // Runs before anything else so no runtime error below can ever bypass login.
 const TOKEN = sessionStorage.getItem('dp_admin_token') || '';
-let IS_DEMO = !appConfig.isProduction && (sessionStorage.getItem('dp_demo_admin') === '1' || TOKEN.startsWith('demo-'));
-
-// In production, demo mode is completely disabled
-if (appConfig.isProduction && IS_DEMO) {
-  sessionStorage.removeItem('dp_demo_admin');
-  IS_DEMO = false;
-}
-
 if (!TOKEN) {
   window.location.href = 'admin-login.html';
   throw new Error('no admin token');
-}
-
-// Helper to block cloud API calls in demo mode
-function assertOnlineMode(featureName) {
-  if (IS_DEMO) {
-    showToast(`${featureName} يتطلب الوضع الأونلاين (Online Mode) — غير متاح في Demo Mode`, 'error');
-    return false;
-  }
-  return true;
 }
 
 // ---------- HTML escaping (XSS prevention) ----------
@@ -118,12 +101,12 @@ const KIND_LABEL = {
   percent: 'Percent / نسبة',
 };
 
-const COUPON_KEY = 'dp_coupons';
-
 // ---------- State ----------
 let allUsers = [];
 let loading = false;
 let editId = null;
+// What the edited account has right now; saving sends only what differs.
+let editBase = null;
 let pendingCoupon = null;
 
 // ---------- DOM Elements ----------
@@ -257,25 +240,18 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// Initialize UI for demo/online mode
-const modeText = IS_DEMO ? 'OFFLINE / محلي (Demo)' : (appConfig.isProduction ? 'ONLINE / إنتاج' : 'ONLINE / تطوير');
-const modeColor = IS_DEMO ? '#ff9800' : '#CCFF00';
-const modeBorder = IS_DEMO ? '#ff980055' : '#CCFF0055';
-
+const modeText = appConfig.isProduction ? 'ONLINE / إنتاج' : 'ONLINE / تطوير';
 elements.modeBadge.textContent = modeText;
-elements.modeBadge.style.color = modeColor;
-elements.modeBadge.style.borderColor = modeBorder;
+elements.modeBadge.style.color = '#CCFF00';
+elements.modeBadge.style.borderColor = '#CCFF0055';
 // The admin JWT carries no email, and dp_current_user is the GYM user signed
 // in on this browser — not the admin. Show the configured admin address.
-elements.adminEmailDisplay.textContent = IS_DEMO
-  ? 'admin@gym.local (Demo)'
-  : (appConfig.adminEmail || 'Admin');
+elements.adminEmailDisplay.textContent = appConfig.adminEmail || 'Admin';
 
 // Logout handler
 elements.adminLogoutBtn.addEventListener('click', () => {
   sessionStorage.removeItem('dp_admin_token');
-  sessionStorage.removeItem('dp_demo_admin');
-  localStorage.removeItem('dp_current_user');
+  // dp_current_user is the gym account on this browser, not the admin's.
   window.location.href = 'index.html';
 });
 
@@ -286,9 +262,6 @@ elements.addUserBtn.addEventListener('click', openCreateUser);
 const API_BASE = appConfig.apiUrl || 'https://mwfbgucayjgbbvcyelbo.functions.supabase.co/gymos-api';
 
 async function api(path, opts = {}) {
-  // Demo mode never talks to the live API (drawer actions, messages and the
-  // health probes used to fire real requests with the fake demo token).
-  if (IS_DEMO) throw new Error('Demo mode — online only / وضع التجربة — يتطلب الاتصال');
   const res = await fetch(API_BASE + path, {
     ...opts,
     headers: {
@@ -343,8 +316,6 @@ function normalizeUser(u) {
     deviceLimit: st ? (st.deviceLimit != null ? st.deviceLimit : null) : (u.deviceLimit != null ? u.deviceLimit : null),
     codeState: st ? (st.codeState || null) : (u.codeState || null),
     days: u.days != null ? u.days : null,
-    password: u.password,
-    _demo: !!u._demo,
     _status: st,
   };
 }
@@ -381,136 +352,66 @@ function fmtSync(ms) {
   return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' })} ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
 }
 
-// ---------- Demo Helpers ----------
-async function demoGetUsers() {
-  return demoUsersAll();
-}
-
-async function demoCreateUser(data) {
-  if (findDemoUser(data.email)) throw new Error('Email already exists / البريد موجود مسبقاً');
-  const users = demoUsersAll();
-  users.push({ ...data, id: 'U' + Date.now().toString(36).toUpperCase(), createdAt: Date.now() });
-  demoUsersSave(users);
-  return users[users.length - 1];
-}
-
-async function demoUpdateUser(userId, updates) {
-  const users = demoUsersAll();
-  const i = users.findIndex(u => u.id === userId);
-  if (i === -1) throw new Error('User not found / المستخدم غير موجود');
-  users[i] = { ...users[i], ...updates };
-  demoUsersSave(users);
-  return users[i];
-}
-
-// ---------- Local Coupon Helpers ----------
-function localCoupons() {
-  try {
-    return JSON.parse(localStorage.getItem(COUPON_KEY)) || [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalCoupons(c) {
-  localStorage.setItem(COUPON_KEY, JSON.stringify(c));
-}
-
-function couponTierOf(k) {
-  return k === 'days_14' ? 'trial' : k === 'days_30' ? 'monthly' : k === 'days_365' ? 'yearly' : k === 'days_custom' ? 'monthly' : null;
-}
-
-function couponDaysOf(k, v) {
-  return k === 'days_14' ? 14 : k === 'days_30' ? 30 : k === 'days_365' ? 365 : k === 'days_custom' ? Math.max(1, parseInt(v, 10) || 0) : 0;
-}
-
 // ---------- Load Users ----------
 let usersCursor = null;
 let usersHasMore = false;
+let usersLoading = false;
+let usersRequest = 0; // a newer list request makes an older reply irrelevant
+
+function usersNotice(icon, title, text) {
+  elements.usersTableBody.innerHTML = `
+    <tr>
+      <td colspan="10">
+        <div class="empty-state">
+          <span class="icon">${icon}</span>
+          <p class="empty-state-title">${esc(title)}</p>
+          <p class="empty-state-text">${esc(text)}</p>
+        </div>
+      </td>
+    </tr>`;
+}
 
 async function loadUsers(append = false) {
-  if (loading) return;
-  loading = true;
-  if (!append) {
-    elements.usersTableBody.innerHTML = `
-      <tr>
-        <td colspan="10">
-          <div class="empty-state">
-            <span class="icon">⏳</span>
-            <p class="empty-state-title">Loading users...</p>
-            <p class="empty-state-text">جاري تحميل قائمة المستخدمين</p>
-          </div>
-        </td>
-      </tr>`;
-  }
-
-  let data, statsRes;
+  if (append && (usersLoading || !usersHasMore)) return;
+  const request = ++usersRequest;
+  usersLoading = true;
+  if (!append) usersNotice('⏳', 'Loading users...', 'جاري تحميل قائمة المستخدمين');
   try {
-    if (IS_DEMO) throw new Error('demo');
-    const params = new URLSearchParams();
-    if (usersCursor) params.set('cursor', usersCursor);
-    params.set('perPage', '200');
+    const params = new URLSearchParams({ perPage: '200' });
+    if (append && usersCursor) params.set('cursor', usersCursor);
     const search = elements.searchInput.value.trim();
     if (search) params.set('q', search);
     // Status is filtered client-side in renderUsers() from the composer status
     // (code row = licence truth); the server's status filter reads metadata only.
-
-    const [apiRes, stats] = await Promise.all([
+    const [page, stats] = await Promise.all([
       api(`/api/users?${params.toString()}`),
       api('/api/admin/backup?scope=stats').catch(() => null),
     ]);
-    data = apiRes;
-    statsRes = stats;
-    usersHasMore = data.hasMore === true;
-    usersCursor = data.nextCursor || null;
-    const users = (data.data || []).map(u => normalizeUser({ ...u, _demo: false }));
-    attachGymStats(users, (statsRes && statsRes.stats) || []);
-    if (append) allUsers.push(...users); else allUsers = users;
-  } catch (err) {
-    if (!IS_DEMO) {
-      console.log('Admin API error:', err.message);
-      if (/(401|403|FORBIDDEN|UNAUTHORIZED)/i.test(err.message || '')) {
-        sessionStorage.removeItem('dp_admin_token');
-        window.location.href = 'admin-login.html';
-        return;
-      }
-      if (!append) {
-        allUsers = [];
-        elements.usersTableBody.innerHTML = `
-          <tr>
-            <td colspan="10">
-              <div class="empty-state">
-                <span class="icon">⚠️</span>
-                <p class="empty-state-title">API Error / خطأ في الاتصال</p>
-                <p class="empty-state-text">${esc(err.message)} — راجع الاتصال / أعد تسجيل الدخول</p>
-              </div>
-            </td>
-          </tr>`;
-      }
-      loading = false;
-      return;
-    }
-    const users = (await demoGetUsers()).map(u => normalizeUser({ ...u, _demo: true }));
-    if (append) allUsers.push(...users); else allUsers = users;
-  }
-
-  if (!append) {
+    if (request !== usersRequest) return;
+    usersHasMore = page.hasMore === true;
+    usersCursor = page.nextCursor || null;
+    const users = (page.data || []).map(normalizeUser);
+    attachGymStats(users, (stats && stats.stats) || []);
+    allUsers = append ? [...allUsers, ...users] : users;
     renderUsers(allUsers);
     updateStats(allUsers);
-  } else {
-    // Append mode: just render the new users
-    const startIdx = allUsers.length - (data?.data?.length || 0);
-    const newUsers = allUsers.slice(startIdx);
-    appendUsersToTable(newUsers);
-    updateStats(allUsers);
+  } catch (err) {
+    if (request !== usersRequest) return;
+    if (/(401|403|FORBIDDEN|UNAUTHORIZED)/i.test(err.message || '')) {
+      sessionStorage.removeItem('dp_admin_token');
+      window.location.href = 'admin-login.html';
+      return;
+    }
+    if (append) { showToast('Could not load more users / تعذر تحميل المزيد', 'error'); return; }
+    allUsers = [];
+    usersNotice('⚠️', 'API Error / خطأ في الاتصال', `${err.message} — راجع الاتصال / أعد تسجيل الدخول`);
+  } finally {
+    if (request === usersRequest) usersLoading = false;
   }
-  loading = false;
 }
 
-function appendUsersToTable(users) {
-  const tbody = elements.usersTableBody;
-  if (!tbody) return;
-  const rows = users.map(u => `
+function userRow(u) {
+  return `
     <tr class="hover:bg-[#171717]/50 transition-colors" data-open-account="${escAttr(u.id || '')}" style="cursor:pointer;" title="Open Account Detail Center / فتح مركز تفاصيل الحساب">
       <td>
         <div class="flex items-center gap-2">
@@ -541,10 +442,7 @@ function appendUsersToTable(users) {
             : `<button class="btn btn-warning btn-sm" data-action="suspend" data-id="${escAttr(u.id)}">⏸️ Suspend / تعليق</button>`}
         </div>
       </td>
-    </tr>`).join('');
-  tbody.insertAdjacentHTML('beforeend', rows);
-  
-  // Event delegation on table body handles all actions — no per-row binding needed
+    </tr>`;
 }
 
 // ---------- Render Users ----------
@@ -580,7 +478,7 @@ function renderUsers(users) {
   const st = elements.statusFilter.value;
   let list = users;
 
-  if (q) list = list.filter(u => (u.email || '').toLowerCase().includes(q) || (u.name || '').toLowerCase().includes(q) || (u.id || '').toLowerCase().includes(q));
+  if (q) list = list.filter(u => (u.email || '').toLowerCase().includes(q) || (u.name || '').toLowerCase().includes(q) || (u.gym_name || '').toLowerCase().includes(q) || (u.id || '').toLowerCase().includes(q));
 
   if (st !== 'all') {
     const now = Date.now();
@@ -595,51 +493,12 @@ function renderUsers(users) {
   }
 
   if (!list.length) {
-    elements.usersTableBody.innerHTML = `
-      <tr>
-        <td colspan="10">
-          <div class="empty-state">
-            <span class="icon">👤</span>
-            <p class="empty-state-title">No users found / لا توجد مستخدمين</p>
-            <p class="empty-state-text">Try adjusting your filters / حاول تعديل الفلاتر</p>
-          </div>
-        </td>
-      </tr>`;
+    usersNotice('👤', 'No users found / لا توجد مستخدمين', 'Try adjusting your filters / حاول تعديل الفلاتر');
     return;
   }
 
-  elements.usersTableBody.innerHTML = list.map(u => `
-    <tr class="hover:bg-[#171717]/50 transition-colors" data-open-account="${escAttr(u.id || '')}" style="cursor:pointer;" title="Open Account Detail Center / فتح مركز تفاصيل الحساب">
-      <td>
-        <div class="flex items-center gap-2">
-          <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0" style="background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);">${esc((u.name || '?').charAt(0).toUpperCase())}</div>
-          <div style="min-width:0;">
-            <span>${esc(u.name || '—')}</span>
-            <span class="subline">${esc([u.created ? 'Created ' + fmtDay(u.created) : '', u.lastSignIn ? 'Login ' + fmtDay(u.lastSignIn) : ''].filter(Boolean).join(' · '))}</span>
-          </div>
-        </div>
-      </td>
-      <td class="font-headline text-sm" style="color: var(--accent);">${esc(u.gym_name || '—')}</td>
-      <td class="font-mono text-sm" style="color: var(--accent);">${esc(u.email || '—')}</td>
-      <td class="font-mono text-xs opacity-70" title="${escAttr(u.id || '')}">${esc(shortId(u.id))}</td>
-      <td>${esc(TIER_LABEL[u.subscription] || u.subscription || 'None')}</td>
-      <td class="whitespace-nowrap">${expiryText(u)}</td>
-      <td class="text-center font-mono text-sm">${(u._gymCodes || []).length ? u._members : '<span class="opacity-40">—</span>'}</td>
-      <td class="text-xs whitespace-nowrap">${(u._gymCodes || []).length && u._lastSync ? fmtSync(u._lastSync) : '<span class="opacity-40">—</span>'}</td>
-      <td>${tierBadge(u)}</td>
-      <td>
-        <div class="flex gap-1 flex-wrap justify-end">
-          <button class="btn btn-secondary btn-sm" data-action="viewdata" data-id="${escAttr(u.id)}" title="عرض بيانات السحابة لهذا الحساب">👁 View / بيانات</button>
-          <button class="btn btn-secondary btn-sm" data-action="backup" data-id="${escAttr(u.id)}" title="تنزيل نسخة JSON من بيانات الحساب">⬇ Backup / نسخ</button>
-          <button class="btn btn-secondary btn-sm" data-action="restore" data-id="${escAttr(u.id)}" title="استعادة بيانات من ملف JSON">⬆ Restore / استعادة</button>
-          <button class="btn btn-secondary btn-sm" data-action="edit" data-id="${escAttr(u.id)}">✎ Edit / تعديل</button>
-          <button class="btn btn-secondary btn-sm" data-action="send-reset" data-email="${escAttr(u.email || '')}" title="إرسال رابط إعادة تعيين كلمة السر إلى بريد المستخدم">🔑 Reset Mail / رابط كلمة السر</button>
-          ${u.status === 'suspended'
-            ? `<button class="btn btn-success btn-sm" data-action="activate" data-id="${escAttr(u.id)}">▶️ Activate / تفعيل</button>`
-            : `<button class="btn btn-warning btn-sm" data-action="suspend" data-id="${escAttr(u.id)}">⏸️ Suspend / تعليق</button>`}
-        </div>
-      </td>
-    </tr>`).join('');
+  // Event delegation on the table body handles every action.
+  elements.usersTableBody.innerHTML = list.map(userRow).join('');
 }
 
 function updateStats(users) {
@@ -657,47 +516,40 @@ function updateStats(users) {
 }
 
 // ---------- Subscription Preview ----------
+const formDays = () => Math.max(0, parseInt(elements.userDays.value, 10) || 0);
+const tierHasDays = (tier) => tier !== 'lifetime' && tier !== 'none';
+
 function previewText() {
   const tier = elements.userSubType.value;
+  const days = formDays();
+  if (editBase && !pendingCoupon && tier === editBase.tier && (!tierHasDays(tier) || days === editBase.days)) {
+    return 'Subscription unchanged / الاشتراك بدون تغيير';
+  }
   if (tier === 'lifetime') return 'Lifetime — never expires / مدى الحياة — لا ينتهي';
   if (tier === 'none') return 'No subscription / بدون اشتراك';
-  const days = parseInt(elements.userDays.value) || DEFAULT_DAYS[tier] || 30;
-  const end = Date.now() + days * 86400000;
-  return `${days} days → ${new Date(end).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric', year: 'numeric' })}  (${days} يوم)`;
+  const end = new Date(Date.now() + days * 86400000);
+  return `${days} days → ${end.toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric', year: 'numeric' })}  (${days} يوم)`;
 }
 
 function refreshPreview() {
-  if (elements.userSubType.value === 'lifetime' || elements.userSubType.value === 'none') {
-    elements.userDays.disabled = true;
-  } else {
-    elements.userDays.disabled = false;
-  }
+  elements.userDays.disabled = !tierHasDays(elements.userSubType.value);
   elements.subPreview.textContent = previewText();
 }
 
-window._setDays = (d) => {
-  elements.userDays.value = d;
-  refreshPreview();
-};
-
-window._setCodeDays = (d) => {
-  elements.codeDays.value = d;
-};
-
 elements.userSubType.addEventListener('change', () => {
-  if (elements.userSubType.value !== 'lifetime' && elements.userSubType.value !== 'none') {
-    elements.userDays.value = parseInt(elements.userDays.value) || DEFAULT_DAYS[elements.userSubType.value] || 30;
-  }
+  const tier = elements.userSubType.value;
+  elements.userDays.value = editBase && tier === editBase.tier ? editBase.days : DEFAULT_DAYS[tier];
   refreshPreview();
 });
 
 elements.userDays.addEventListener('input', refreshPreview);
 
-// Quick-set day buttons for user modal
+// The "+N" buttons add to what an existing customer has left; for a new
+// account they pick the length.
 document.querySelectorAll('[data-days]').forEach(btn => {
   btn.addEventListener('click', () => {
-    const days = parseInt(btn.dataset.days);
-    elements.userDays.value = days;
+    if (elements.userDays.disabled) return;
+    elements.userDays.value = parseInt(btn.dataset.days, 10) + (editBase ? formDays() : 0);
     refreshPreview();
   });
 });
@@ -713,6 +565,7 @@ document.querySelectorAll('[data-code-days]').forEach(btn => {
 // ---------- Modal: Create / Edit User ----------
 function openCreateUser() {
   editId = null;
+  editBase = null;
   elements.userModalTitleText.textContent = 'Add User / إضافة مستخدم';
   elements.passwordRow.classList.remove('hidden');
   elements.userPassword.required = true;
@@ -741,8 +594,13 @@ function editUser(id) {
   // An expired account still has a plan — preselect it instead of "none"
   const cur = u.subscription === 'expired' ? u.plan : u.subscription;
   const tier = ['trial', 'monthly', 'yearly', 'lifetime', 'none'].includes(cur) ? cur : 'none';
+  // The days field is the REMAINING time. It used to be prefilled with 30, so
+  // saving a renamed account silently reset its subscription to 30 days.
+  editBase = { tier, days: tierHasDays(tier) && u.subEnd ? Math.max(0, Math.ceil((u.subEnd - Date.now()) / 86400000)) : 0 };
   elements.userSubType.value = tier;
-  elements.userDays.value = u.days || (tier === 'yearly' ? 365 : tier === 'trial' ? 14 : tier === 'lifetime' ? 0 : 30);
+  elements.userDays.value = editBase.days;
+  elements.couponCode.value = '';
+  elements.couponResult.textContent = '';
   elements.submitUserBtn.textContent = 'Save Changes / حفظ';
   elements.couponSection.classList.remove('hidden');
   pendingCoupon = null;
@@ -791,102 +649,82 @@ elements.couponModal.addEventListener('click', (e) => {
 });
 
 // ---------- Save User (Create or Edit) ----------
+/** The /actions calls that turn the account's subscription into the form's. */
+function licenceOps(base, tier, days, couponUsed) {
+  const tierChanged = tier !== base.tier;
+  if (!tierHasDays(tier)) {
+    if (!tierChanged) return [];
+    return [tier === 'lifetime' ? { op: 'set_unlimited' } : { op: 'terminate' }];
+  }
+  if (!tierChanged && days === base.days && !couponUsed) return [];
+  return [...(tierChanged ? [{ op: 'set_plan', tier }] : []), { op: 'set_remaining', days }];
+}
+
+async function saveEditedUser(id, base, { name, tier, days, coupon }) {
+  if (coupon) {
+    try { await apiRedeemCoupon(coupon, id); } catch (err) {
+      throw new Error((err.message || 'Coupon could not be redeemed') + ' / تعذر استخدام الكوبون', { cause: err });
+    }
+  }
+  try {
+    // Licence changes go through the audited /actions ops: they update the
+    // code row (the licence truth) as well as the metadata mirror.
+    for (const action of licenceOps(base, tier, days, !!coupon)) {
+      await api('/api/admin/users/' + encodeURIComponent(id) + '/actions', { method: 'POST', body: JSON.stringify(action) });
+    }
+    const before = allUsers.find(x => x.id === id);
+    if (!before || (before.name || '') !== name) {
+      await api('/api/users/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ name }) });
+    }
+  } catch (err) {
+    if (coupon) await apiReleaseCoupon(coupon, id).catch(e => console.warn('coupon release failed', e));
+    throw err;
+  }
+}
+
 elements.userForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (loading) return;
 
+  const id = editId;
+  const isNew = id === null;
   const name = elements.userName.value.trim();
   const email = elements.userEmail.value.trim().toLowerCase();
   const password = elements.userPassword.value;
   const tier = elements.userSubType.value;
-  const days = parseInt(elements.userDays.value) || DEFAULT_DAYS[tier] || 0;
+  const days = tierHasDays(tier) ? formDays() : 0;
 
   if (!name || !email) {
     elements.userModalMsg.textContent = 'Name and email are required / الاسم والبريد مطلوبان';
     return;
   }
-  if (editId === null && password.length < 8) {
+  if (isNew && password.length < 8) {
     elements.userModalMsg.textContent = 'Password must be 8+ characters / 8 أحرف على الأقل';
+    return;
+  }
+  if (isNew && tierHasDays(tier) && days < 1) {
+    elements.userModalMsg.textContent = 'Enter the number of days / أدخل عدد الأيام';
     return;
   }
 
   loading = true;
   elements.userModalMsg.textContent = '';
   elements.submitUserBtn.disabled = true;
-
-  const now = Date.now();
-  const subEnd = tier === 'lifetime' ? now + 36500 * 86400000 : tier === 'none' ? null : now + days * 86400000;
-  const subscription = {
-    tier,
-    days: tier === 'lifetime' || tier === 'none' ? 0 : days,
-  };
-
-  // Claim coupon first (if any) — atomic redeem
-  let claimedCoupon = null;
-  if (pendingCoupon) {
-    try {
-      await apiRedeemCoupon(pendingCoupon, editId || 'pending');
-      claimedCoupon = { code: pendingCoupon, userId: editId || 'pending' };
-    } catch (err) {
-      elements.userModalMsg.textContent = (err.message || 'Coupon could not be redeemed') + ' / الكوبون مستخدم بالفعل';
-      loading = false;
-      elements.submitUserBtn.disabled = false;
-      return;
-    }
-  }
-
-  let savedId = editId;
   try {
-    if (editId === null) {
-      if (IS_DEMO) {
-        const created = await demoCreateUser({
-          name, email, password, status: 'active',
-          subscription: tier === 'none' ? 'none' : (tier === 'lifetime' ? 'active' : tier),
-          subStart: now, subEnd, subTier: tier, days: subscription.days,
-          lastLogin: null,
-        });
-        savedId = created && created.id;
-        if (claimedCoupon) claimedCoupon.userId = savedId || 'pending';
-      } else {
-        const created = await api('/api/users', {
-          method: 'POST',
-          body: JSON.stringify({ email, password, full_name: name, subscription }),
-        });
-        savedId = created && created.id;
-        if (claimedCoupon) claimedCoupon.userId = savedId || 'pending';
-      }
+    if (isNew) {
+      await api('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({ email, password, full_name: name, subscription: { tier, days } }),
+      });
     } else {
-      if (IS_DEMO) {
-        await demoUpdateUser(editId, {
-          name,
-          subscription: tier === 'none' ? 'none' : (tier === 'lifetime' ? 'active' : tier),
-          subStart: (allUsers.find(x => x.id === editId) || {}).subStart || now,
-          subEnd, subTier: tier, days: subscription.days, status: 'active',
-        });
-      } else {
-        // Licence changes go through the audited /actions ops: they update the
-        // code row (the licence truth) as well as the metadata mirror.
-        const act = (op, extra) => api('/api/admin/users/' + encodeURIComponent(editId) + '/actions', {
-          method: 'POST', body: JSON.stringify({ op, ...(extra || {}) }),
-        });
-        if (tier === 'lifetime') await act('set_unlimited');
-        else if (tier === 'none') await act('terminate');
-        else { await act('set_plan', { tier }); await act('set_remaining', { days }); }
-        const before = allUsers.find(x => x.id === editId);
-        if (!before || (before.name || '') !== name) {
-          await api('/api/users/' + encodeURIComponent(editId), { method: 'PATCH', body: JSON.stringify({ name }) });
-        }
-      }
+      await saveEditedUser(id, editBase, { name, tier, days, coupon: pendingCoupon });
     }
-    elements.userModal.classList.add('hidden');
-    pendingCoupon = null;
+    closeUserModal();
+    V2_CACHE.codes = null;
     await loadUsers();
-    showToast(editId === null ? 'User created successfully / تم إنشاء المستخدم بنجاح' : 'User updated successfully / تم تحديث المستخدم بنجاح', 'success');
+    showToast(isNew ? 'User created successfully / تم إنشاء المستخدم بنجاح' : 'User updated successfully / تم تحديث المستخدم بنجاح', 'success');
   } catch (err) {
     console.error(err);
-    if (claimedCoupon) {
-      try { await apiReleaseCoupon(claimedCoupon.code, claimedCoupon.userId); } catch (e) { console.warn('coupon release failed', e); }
-    }
     elements.userModalMsg.textContent = err.message || 'Failed / فشل';
   } finally {
     loading = false;
@@ -952,11 +790,6 @@ function triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-function csvCell(v) {
-  const s = v == null ? '' : String(v);
-  return /["\n,]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-}
-
 /** headers: string[], rows: any[][] */
 async function exportTableRows(filenameBase, headers, rows, ext) {
   if (ext === 'csv') {
@@ -993,7 +826,7 @@ function codeExportRows(codes) {
 
 async function exportCodesXLSX() {
   try {
-    const codes = IS_DEMO ? demoCodesAll() : await v2FetchCodes(true);
+    const codes = await v2FetchCodes(true);
     const { headers, rows } = codeExportRows(codes);
     await exportTableRows('gymos-codes', headers, rows, 'xlsx');
     showToast('Codes exported to Excel / تم تصدير الأكواد إلى Excel', 'success');
@@ -1005,7 +838,7 @@ async function exportCodesXLSX() {
 
 async function exportCodesCSV() {
   try {
-    const codes = IS_DEMO ? demoCodesAll() : await v2FetchCodes(true);
+    const codes = await v2FetchCodes(true);
     const { headers, rows } = codeExportRows(codes);
     await exportTableRows('gymos-codes', headers, rows, 'csv');
     showToast('Codes exported to CSV / تم تصدير الأكواد إلى CSV', 'success');
@@ -1026,12 +859,9 @@ function findGymUser(id) {
   return allUsers.find(u => u.id === id) || null;
 }
 
-// Demo/offline mode has no server gyms, and an account without a bound code
-// has nothing to fetch. Returns the user's codes, or null after explaining why.
+// An account without a bound code has nothing to fetch. Returns the user's codes, or null after explaining why.
 function gymCodesFor(u) {
   if (!u) { showToast('User not found / المستخدم غير موجود', 'error'); return null; }
-  if (!assertOnlineMode('بيانات السحابة')) return null;
-  if (u._demo) { showToast('Demo users have no cloud data / مستخدمو Demo ليس لديهم بيانات سحابية', 'error'); return null; }
   const codes = u._gymCodes || [];
   if (!codes.length) { showToast('No activation code bound to this account / لا يوجد كود مرتبط بهذا الحساب', 'error'); return null; }
   return codes;
@@ -1158,6 +988,28 @@ async function backupUserData(id) {
   }
 }
 
+/** Which of this account's codes a backup file is for, and the gym data in it.
+ *  Accepts our per-user export, the full dump, a pre-restore snapshot, the
+ *  app's own backup file and a bare gym-data object. A file that belongs to other codes returns no data —
+ *  restoring it would overwrite another customer's gym. */
+function pickRestoreSource(parsed, codes) {
+  if (parsed.kind === 'pre-restore-snapshot') {
+    return codes.includes(parsed.code) ? { code: parsed.code, data: parsed.data } : { code: null, data: null };
+  }
+  if (!Array.isArray(parsed.codes)) { // the app's own export wraps the data
+    return { code: codes[0], data: Array.isArray(parsed.data?.members) ? parsed.data : parsed };
+  }
+  const rows = [
+    ...parsed.codes.flatMap(e => (e?.code?.code ? (e.gyms || []).map(g => ({ ...g, code: e.code.code })) : [])),
+    ...(Array.isArray(parsed.gyms) ? parsed.gyms : []),
+  ];
+  for (const code of codes) {
+    const mine = rows.filter(g => g?.code === code);
+    if (mine.length) return { code, data: (mine.find(g => !g.device_id) || mine[0]).data };
+  }
+  return { code: null, data: null };
+}
+
 async function restoreUserData(id) {
   const u = findGymUser(id);
   const codes = gymCodesFor(u);
@@ -1177,37 +1029,14 @@ async function restoreUserData(id) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       showToast('Unsupported file shape / شكل الملف غير مدعوم', 'error'); return;
     }
-    // Accept either our own export ({ codes: [...] }), the FULL dump
-    // ({ generatedAt, codes: [toRecord], gyms: [rows], users, … } — v1.4.9,
-    // QA A5: the full dump used to be rejected by this tool), or a raw
-    // gym-data object.
-    let targetCode = codes[0];
-    let data = null;
-    if (Array.isArray(parsed.codes)) {
-      // Full-dump entries are flat toRecord objects ({code: 'X', …});
-      // per-code exports are nested ({code: {code: 'X'}, gyms: [...]}).
-      const flat = parsed.codes.find(e => e?.code && typeof e.code === 'string');
-      const entry = flat
-        ? (parsed.gyms || []).length ? { code: { code: codes.find(c => parsed.gyms.some(g => g.code === c)) || flat.code }, gyms: (parsed.gyms || []).filter(g => codes.includes(g.code)) } : null
-        : parsed.codes.find(e => codes.includes(e?.code?.code)) || parsed.codes[0];
-      if (entry) {
-        targetCode = entry?.code?.code || targetCode;
-        const rows = entry.gyms || [];
-        data = (rows.find(g => g.device_id === '') || rows[0])?.data || null;
-      }
-      if (data == null && Array.isArray(parsed.gyms)) {
-        // full-dump fallback: shared (device_id '') row for one of this account's codes
-        const row = parsed.gyms.find(g => codes.includes(g.code) && g.device_id === '') || parsed.gyms.find(g => codes.includes(g.code));
-        if (row) { targetCode = row.code; data = row.data || null; }
-      }
-    } else {
-      data = parsed;
+    const { code: targetCode, data } = pickRestoreSource(parsed, codes);
+    if (!targetCode) {
+      showToast('This file belongs to another account / الملف يخص حساباً آخر', 'error'); return;
     }
-    if (!data || typeof data !== 'object' || Array.isArray(data)
-      || (data.members != null && !Array.isArray(data.members))) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.members)) {
       showToast('No gym data inside this file / لا توجد بيانات داخل الملف', 'error'); return;
     }
-    const newCount = Array.isArray(data.members) ? data.members.length : 0;
+    const newCount = data.members.length;
 
     // Show BOTH sides in the confirmation, and keep the server's current copy
     // around for the pre-restore snapshot.
@@ -1216,7 +1045,11 @@ async function restoreUserData(id) {
       const res = await api(`/api/admin/backup?scope=code&code=${encodeURIComponent(targetCode)}`);
       const rows = res.gyms || [];
       current = (rows.find(g => g.device_id === '') || rows[0])?.data ?? null;
-    } catch { /* offline — the warning below still stands */ }
+    } catch (err) {
+      // No copy of what is there now means no way back — don't replace it.
+      showToast('Restore stopped — could not read the current data / أُوقفت الاستعادة، تعذر قراءة البيانات الحالية: ' + err.message, 'error');
+      return;
+    }
     const curCount = Array.isArray(current?.members) ? current.members.length : 0;
 
     const confirmed = await showConfirm({
@@ -1242,7 +1075,6 @@ async function restoreUserData(id) {
       // 2) then the actual replace
       await api('/api/admin/backup', { method: 'PUT', body: JSON.stringify({ code: targetCode, data }) });
       showToast('Restored / تمت الاستعادة بنجاح', 'success');
-      loading = false;
       await loadUsers();
     } catch (err) {
       showToast('Restore failed: ' + err.message, 'error');
@@ -1275,7 +1107,6 @@ elements.usersTableBody.addEventListener('click', async (e) => {
 
   // Email the user a branded password-reset link (GoTrue recovery via SMTP).
   if (action === 'send-reset') {
-    if (IS_DEMO) { showToast('Demo mode — no email sent / وضع التجربة — لا إيميل', 'error'); return; }
     const email = btn.dataset.email || '';
     if (!email) { showToast('No email on this account / لا يوجد بريد لهذا الحساب', 'error'); return; }
     const confirmedReset = await showConfirm({
@@ -1319,25 +1150,17 @@ elements.usersTableBody.addEventListener('click', async (e) => {
   loading = true;
   let updated = false;
   try {
-    if (IS_DEMO) {
-      await demoUpdateUser(id, { status: isSuspend ? 'suspended' : 'active' });
-      updated = true;
-    } else {
-      // The /actions op also mirrors the suspension onto every owned code,
-      // so the user cannot keep signing in with an activation code.
-      await api('/api/admin/users/' + encodeURIComponent(id) + '/actions', {
-        method: 'POST',
-        body: JSON.stringify({ op: isSuspend ? 'suspend' : 'reactivate' }),
-      });
-      updated = true;
-    }
+    // The /actions op also mirrors the suspension onto every owned code,
+    // so the user cannot keep signing in with an activation code.
+    await api('/api/admin/users/' + encodeURIComponent(id) + '/actions', {
+      method: 'POST',
+      body: JSON.stringify({ op: isSuspend ? 'suspend' : 'reactivate' }),
+    });
+    updated = true;
   } catch (err) {
     console.error(err);
     showToast('Action failed: ' + err.message, 'error');
   }
-  // Release the flag BEFORE refreshing: loadUsers() early-returns while
-  // loading is true, which silently left the table stale after every
-  // suspend/activate until the admin hit Refresh by hand.
   loading = false;
   if (updated) {
     await loadUsers();
@@ -1350,33 +1173,17 @@ let searchDebounce = null;
 elements.searchInput.addEventListener('input', () => {
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(() => {
-    usersCursor = null;
-    usersHasMore = false;
-    loadUsers(false);
+    loadUsers();
   }, 300);
 });
-elements.statusFilter.addEventListener('change', () => {
-  usersCursor = null;
-  usersHasMore = false;
-  loadUsers(false);
-});
-elements.refreshBtn.addEventListener('click', () => {
-  usersCursor = null;
-  usersHasMore = false;
-  loadUsers(false);
-});
+elements.statusFilter.addEventListener('change', () => renderUsers(allUsers));
+elements.refreshBtn.addEventListener('click', () => loadUsers());
 
 // Load more users on scroll (infinite scroll)
-let scrollLoading = false;
 window.addEventListener('scroll', () => {
-  if (scrollLoading || !usersHasMore || loading) return;
-  const scrollTop = window.scrollY || document.documentElement.scrollTop;
-  const scrollHeight = document.documentElement.scrollHeight;
-  const clientHeight = document.documentElement.clientHeight;
-  if (scrollTop + clientHeight >= scrollHeight - 200) {
-    scrollLoading = true;
-    loadUsers(true).finally(() => { scrollLoading = false; });
-  }
+  if (!usersHasMore || usersLoading) return;
+  const { scrollTop, scrollHeight, clientHeight } = document.documentElement;
+  if (scrollTop + clientHeight >= scrollHeight - 200) loadUsers(true);
 });
 
 // ============================================================
@@ -1411,11 +1218,7 @@ async function loadCodes(keepPage) {
   if (keepPage !== true && elements.codeListBody) elements.codeListBody.innerHTML = `<tr><td colspan="7"><div class="skeleton" style="height:1.2rem;margin:.5rem 0;"></div><div class="skeleton" style="height:1.2rem;margin:.5rem 0;"></div><div class="skeleton" style="height:1.2rem;margin:.5rem 0;"></div></td></tr>`;
   let rows = [];
   try {
-    if (IS_DEMO) {
-      rows = demoCodesAll();
-    } else {
-      rows = [...await v2FetchCodes(keepPage !== true)];
-    }
+    rows = [...await v2FetchCodes(keepPage !== true)];
   } catch (err) {
     elements.codeListBody.innerHTML = `<tr><td colspan="7" style="color: var(--danger);">${esc(err.message || 'Could not load codes')}</td></tr>`;
     if (elements.codeCountBadge) elements.codeCountBadge.textContent = '—';
@@ -1530,19 +1333,10 @@ elements.codeListBody.addEventListener('click', async (e) => {
 
   btn.disabled = true;
   try {
-    if (IS_DEMO) {
-      const list = demoCodesAll();
-      const item = list.find(c => c.code === code);
-      if (item) {
-        item.revoked = isRevoke;
-        localStorage.setItem('dp_demo_codes', JSON.stringify(list));
-      }
-    } else {
-      await api('/api/codes/' + encodeURIComponent(code) + '/revoke', {
-        method: 'PATCH',
-        body: JSON.stringify({ revoked: isRevoke }),
-      });
-    }
+    await api('/api/codes/' + encodeURIComponent(code) + '/revoke', {
+      method: 'PATCH',
+      body: JSON.stringify({ revoked: isRevoke }),
+    });
     await loadCodes();
     showToast(isRevoke ? 'Code revoked / تم إلغاء الكود' : 'Code restored / تم استعادة الكود', 'success');
   } catch (err) {
@@ -1575,13 +1369,20 @@ elements.codeLoadMoreBtn?.addEventListener('click', () => {
 });
 
 // Create code modal
+const CODE_DAYS = { monthly: 60, yearly: 365, lifetime: 0 };
+function syncCodeDays() {
+  elements.codeDays.value = CODE_DAYS[elements.codeTier.value] ?? 30;
+  elements.codeDays.disabled = elements.codeTier.value === 'lifetime';
+}
+elements.codeTier.addEventListener('change', syncCodeDays);
+
 elements.addCodeBtn.addEventListener('click', () => {
   elements.codeForm.reset();
   elements.codeModalMsg.textContent = '';
   elements.codeResult.classList.add('hidden');
   elements.codeCustom.value = '';
   elements.codeTier.value = 'monthly';
-  elements.codeDays.value = 60;
+  syncCodeDays();
   elements.codeDeviceLimit.value = 3;
   elements.codeOwner.value = '';
   elements.codeNote.value = '';
@@ -1595,8 +1396,7 @@ elements.codeForm.addEventListener('submit', async (e) => {
 
   const custom = elements.codeCustom.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
   const tier = elements.codeTier.value;
-  const daysRaw = parseInt(elements.codeDays.value) || 0;
-  const days = daysRaw > 0 ? daysRaw : tier === 'lifetime' ? 0 : tier === 'yearly' ? 365 : 30;
+  const days = tier === 'lifetime' ? 0 : parseInt(elements.codeDays.value, 10) || DEFAULT_DAYS[tier] || 30; // 0 = auto by plan
   const deviceLimit = parseInt(elements.codeDeviceLimit.value) || 3;
   const owner = elements.codeOwner.value.trim().toLowerCase();
   const note = elements.codeNote.value.trim();
@@ -1607,35 +1407,10 @@ elements.codeForm.addEventListener('submit', async (e) => {
 
   try {
     let result;
-    if (IS_DEMO) {
-      const list = demoCodesAll();
-      const code = custom || (() => {
-        const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        let c;
-        do { c = Array.from({ length: 6 }, () => ALPHA[Math.floor(Math.random() * ALPHA.length)]).join(''); }
-        while (list.some(x => x.code === c));
-        return c;
-      })();
-      if (list.some(x => x.code === code)) throw new Error('Code already exists / الكود موجود مسبقاً');
-
-      const item = {
-        id: code, code, tier, days,
-        owner, note,
-        used: false, revoked: false,
-        createdAt: Date.now(),
-        data_enabled: true, sync_enabled: true,
-        device_limit: deviceLimit,
-        devices: [],
-      };
-      list.unshift(item);
-      localStorage.setItem('dp_demo_codes', JSON.stringify(list));
-      result = { code, ...item };
-    } else {
-      result = await api('/api/codes', {
-        method: 'POST',
-        body: JSON.stringify({ custom: custom || '', tier, days, device_limit: deviceLimit, owner, note }),
-      });
-    }
+    result = await api('/api/codes', {
+      method: 'POST',
+      body: JSON.stringify({ custom: custom || '', tier, days, device_limit: deviceLimit, owner, note }),
+    });
 
     // Show result with copy + WhatsApp
     elements.codeResultValue.textContent = result.code;
@@ -1644,6 +1419,7 @@ elements.codeForm.addEventListener('submit', async (e) => {
     elements.codeModalMsg.textContent = 'Code created successfully! / تم إنشاء الكود بنجاح';
     elements.codeModalMsg.style.color = 'var(--accent)';
     elements.codeForm.reset();
+    syncCodeDays();
     await loadCodes();
     showToast('Code created successfully / تم إنشاء الكود بنجاح', 'success');
   } catch (err) {
@@ -1681,19 +1457,8 @@ async function resetCodePassword(code) {
 
   try {
     let tempPassword;
-    if (IS_DEMO) {
-      const list = demoCodesAll();
-      const item = list.find(c => c.code === code);
-      if (!item) throw new Error('Code not found');
-      const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      tempPassword = Array.from({ length: 12 }, () => ALPHA[Math.floor(Math.random() * ALPHA.length)]).join('');
-      item.passHash = 'demo';
-      item.plainPassword = tempPassword;
-      localStorage.setItem('dp_demo_codes', JSON.stringify(list));
-    } else {
-      const res = await api('/api/codes/' + encodeURIComponent(code) + '/reset-password', { method: 'PATCH' });
-      tempPassword = res.tempPassword;
-    }
+    const res = await api('/api/codes/' + encodeURIComponent(code) + '/reset-password', { method: 'PATCH' });
+    tempPassword = res.tempPassword;
     elements.pwResultValue.textContent = tempPassword;
     elements.pwModal.classList.remove('hidden');
     showToast('Temporary password generated / تم إنشاء كلمة مرور مؤقتة', 'success');
@@ -1715,67 +1480,27 @@ elements.pwCopyBtn.addEventListener('click', async () => {
 // ============================================================
 
 async function apiListCoupons() {
-  if (IS_DEMO) return localCoupons();
   const r = await api('/api/coupons?limit=200');
   return Array.isArray(r) ? r : (r.data || []);
 }
 
 async function apiDeleteCoupon(code) {
-  if (IS_DEMO) {
-    saveLocalCoupons(localCoupons().filter(c => c.code.toUpperCase() !== code.toUpperCase()));
-    return;
-  }
   await api('/api/coupons/' + encodeURIComponent(code), { method: 'DELETE' });
 }
 
 async function apiCreateCoupon(code, kind, value, description) {
-  if (IS_DEMO) {
-    const list = localCoupons();
-    if (list.some(c => c.code.toUpperCase() === code.toUpperCase())) throw new Error('Coupon code already exists / رمز الكوبون موجود مسبقاً');
-    const rec = { code, kind, value, description, used: false, createdAt: Date.now() };
-    saveLocalCoupons([rec, ...list]);
-    return rec;
-  }
   return api('/api/coupons', { method: 'POST', body: JSON.stringify({ code, kind, value, description }) });
 }
 
 async function apiPeekCoupon(code) {
-  if (IS_DEMO) {
-    const c = localCoupons().find(x => x.code.toUpperCase() === code.toUpperCase());
-    if (!c) throw new Error('Invalid coupon / كوبون غير صحيح');
-    if (c.used) throw new Error('Coupon already used / الكوبون مستخدم بالفعل');
-    return { coupon: c, tier: couponTierOf(c.kind), days: couponDaysOf(c.kind, c.value) };
-  }
   return api('/api/coupons/' + encodeURIComponent(code));
 }
 
 async function apiRedeemCoupon(code, userId) {
-  if (IS_DEMO) {
-    const list = localCoupons();
-    const i = list.findIndex(x => x.code.toUpperCase() === code.toUpperCase());
-    if (i === -1) throw new Error('Invalid coupon / كوبون غير صحيح');
-    if (list[i].used) throw new Error('Coupon already used / الكوبون مستخدم بالفعل');
-    list[i].used = true;
-    list[i].usedAt = Date.now();
-    list[i].usedBy = userId || '';
-    saveLocalCoupons(list);
-    return { ok: true };
-  }
   return api('/api/coupons/redeem', { method: 'POST', body: JSON.stringify({ code, userId: userId || '' }) });
 }
 
 async function apiReleaseCoupon(code, userId) {
-  if (IS_DEMO) {
-    const list = localCoupons();
-    const i = list.findIndex(x => x.code.toUpperCase() === code.toUpperCase());
-    if (i !== -1 && list[i].usedBy === userId) {
-      list[i].used = false;
-      list[i].usedBy = '';
-      list[i].usedAt = null;
-      saveLocalCoupons(list);
-    }
-    return;
-  }
   await api('/api/coupons/release', { method: 'POST', body: JSON.stringify({ code, userId }) });
 }
 
@@ -1921,8 +1646,9 @@ elements.applyCouponBtn.addEventListener('click', async () => {
     const r = await apiPeekCoupon(code);
     pendingCoupon = code;
     if (r.tier) {
+      // Coupon days go on top of the time the customer already has left.
       elements.userSubType.value = r.tier;
-      elements.userDays.value = r.days;
+      elements.userDays.value = r.days + (editBase ? editBase.days : 0);
     }
     elements.couponResult.textContent = 'Coupon applied — save to confirm / تم تطبيق الكوبون — احفظ للتأكيد';
     elements.couponResult.style.color = 'var(--accent)';
@@ -1944,10 +1670,6 @@ elements.applyCouponBtn.addEventListener('click', async () => {
 // ============================================================
 
 // Expose functions for inline onclick handlers
-window._openCreate = openCreateUser;
-window._editUser = editUser;
-window._setDays = (d) => { elements.userDays.value = d; refreshPreview(); };
-window._setCodeDays = (d) => { elements.codeDays.value = d; };
 // The modal markup uses inline onclick="closeXxxModal()" — without these
 // exports every ✕ button threw a ReferenceError and modals never closed.
 window.closeUserModal = closeUserModal;
@@ -2018,34 +1740,30 @@ function v2Donut(parts) {
 // ---------- V2 fetch caches (60s) ----------
 const V2_CACHE = { errors: null, errorsAt: 0, audit: null, auditAt: 0, codes: null, codesAt: 0, stats: null, statsAt: 0 };
 async function v2FetchErrors(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.errors && Date.now() - V2_CACHE.errorsAt < 60000) return V2_CACHE.errors;
   const r = await api('/api/admin/errors?limit=200');
   V2_CACHE.errors = (r && r.data) || []; V2_CACHE.errorsAt = Date.now();
   return V2_CACHE.errors;
 }
 async function v2FetchAudit(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.audit && Date.now() - V2_CACHE.auditAt < 60000) return V2_CACHE.audit;
   const r = await api('/api/admin/audit-log?limit=200');
   V2_CACHE.audit = (r && r.data) || []; V2_CACHE.auditAt = Date.now();
   return V2_CACHE.audit;
 }
 async function v2FetchCodes(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.codes && Date.now() - V2_CACHE.codesAt < 60000) return V2_CACHE.codes;
   V2_CACHE.codes = await fetchAllCodePages(); V2_CACHE.codesAt = Date.now();
   return V2_CACHE.codes;
 }
 async function v2FetchStats(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.stats && Date.now() - V2_CACHE.statsAt < 60000) return V2_CACHE.stats;
   const r = await api('/api/admin/backup?scope=stats').catch(() => null);
   V2_CACHE.stats = (r && r.stats) || []; V2_CACHE.statsAt = Date.now();
   return V2_CACHE.stats;
 }
 async function v2FetchGymForCode(code) {
-  if (IS_DEMO || !code) return null;
+  if (!code) return null;
   const r = await api('/api/admin/backup?scope=code&code=' + encodeURIComponent(code)).catch(() => null);
   if (!r) return null;
   const gyms = Array.isArray(r.gyms) ? r.gyms : (r.gym ? [r.gym] : []);
@@ -2053,7 +1771,6 @@ async function v2FetchGymForCode(code) {
 }
 // Expiring accounts (server endpoint; falls back to a local estimate on failure)
 async function v2FetchExpiring(force) {
-  if (IS_DEMO) return null;
   if (!force && V2_CACHE.expiring && Date.now() - V2_CACHE.expiringAt < 60000) return V2_CACHE.expiring;
   const r = await api('/api/admin/expiring?days=14');
   V2_CACHE.expiring = (r && Array.isArray(r.data)) ? r.data : [];
@@ -2920,6 +2637,7 @@ async function drRenderLicense(u) {
       }
       if (previewEl) previewEl.textContent = txt || 'Done / تم';
       showToast('Action completed / تم الإجراء', 'success');
+      V2_CACHE.codes = null;
       await loadUsers();
       const fresh = allUsers.find(x => x.id === u.id);
       if (fresh) { drCurrent = fresh; drRenderLicense(fresh); }
@@ -3032,6 +2750,7 @@ async function drRenderLicense(u) {
       // licence code row AND the metadata mirror — the code row is the truth.
       await api('/api/admin/users/' + encodeURIComponent(u.id) + '/actions', { method: 'POST', body: JSON.stringify({ op: 'adjust_days', days: add }) });
       showToast('Subscription extended / تم تمديد الاشتراك', 'success');
+      V2_CACHE.codes = null;
       await loadUsers();
       const fresh = allUsers.find(x => x.id === u.id);
       if (fresh) drRenderLicense(fresh); else drRenderLicense(u);

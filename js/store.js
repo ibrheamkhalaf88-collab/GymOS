@@ -5,11 +5,12 @@
 // ============================================================
 
 import { requireWrite } from "./access.js";
+import { codeSessionFromRecord, readSession, writeSession } from "./session.js";
 
 const PREFIX = "dp_";
 const COLLECTIONS = ["members", "devices", "trainers", "ledger", "checkins", "notifications", "audit_log"];
 const TOMB_KEY = "dp_tombstones";
-const AUDIT_KEY = "dp_audit_log";
+const LEGACY_AUDIT_KEY = "dp_audit_log"; // one log shared by every account on the device
 const AUDIT_MAX = 5000; // احتفظ بـ 5000 عملية كحد أقصى
 
 const listeners = new Map();
@@ -85,11 +86,26 @@ function writeTomb(t) { localStorage.setItem(memTombKey(), JSON.stringify(t)); }
 function tsOf(it) { return Number(it && it.updatedAt) || Number(it && it.createdAt) || 0; }
 
 // ---------- Audit Log ----------
+// One log per account. It used to be a single device-wide key, so signing in to
+// a second gym showed the first gym's member names and phones. An account that
+// has no log yet starts from its OWN rows of that shared key.
 function readAudit() {
-  try { return JSON.parse(localStorage.getItem(AUDIT_KEY)) || []; }
-  catch { return []; }
+  const list = parseList(localStorage.getItem(memColKey("audit_log")));
+  if (list) return list;
+  const uid = currentAccountId();
+  return (parseList(localStorage.getItem(LEGACY_AUDIT_KEY)) || [])
+    .filter((l) => l && String(l.userId).replace(/[^A-Za-z0-9_-]/g, "") === uid);
 }
-function writeAudit(list) { localStorage.setItem(AUDIT_KEY, JSON.stringify(list)); }
+function writeAudit(list) {
+  // The member/payment row is already saved by now. A full disk must not turn
+  // that into an exception, or the ledger entry that follows is never written.
+  try { localStorage.setItem(memColKey("audit_log"), JSON.stringify(list)); }
+  catch (e) { console.warn("[GymOS] audit entry skipped:", e && e.message); }
+}
+function parseList(raw) {
+  try { const v = JSON.parse(raw); return Array.isArray(v) ? v : null; }
+  catch { return null; }
+}
 
 function currentUserIdentity() {
   try {
@@ -160,6 +176,7 @@ let _cloudTimer = null;
 // reached the cloud yet. The Settings cloud-sync row renders this state
 // live; the UI listens to the "dp:syncstatus" event.
 const PENDING_KEY = "dp_pending_sync";
+let _editSeq = 0; // bumped on every local change, so a push can tell what it covered
 let _syncState = "ok"; // ok | syncing | error | auth
 let _lastSyncOk = 0;
 
@@ -228,18 +245,21 @@ function syncStatusDetailed() {
   };
 }
 
-function markSaved() {
-  localStorage.removeItem(PENDING_KEY);
+function markSaved(pushedSeq) {
+  // Edits made while the request was in flight are not in the cloud yet.
+  if (pushedSeq === _editSeq) localStorage.removeItem(PENDING_KEY);
   _lastSyncOk = Date.now();
   _authFails = 0; // نجاح واحد يلغي سلسلة فشل المصادقة
   resumeAutoSync(); // إن كان المؤقّت معلّقاً بسبب 401 → أعد تشغيله
   setSyncState("ok");
 }
 
+const LOCAL_ONLY = new Set(["checkins", "notifications", "audit_log"]); // never leave the device
+
 function cloudDump() {
   const dump = {};
   COLLECTIONS.forEach((c) => {
-    if (c === "checkins" || c === "notifications") return; // logs stay local-only
+    if (LOCAL_ONLY.has(c)) return;
     const list = read(c);
     if (c === "members") {
       dump[c] = list.filter((x) => !x._demo).map(({ photo: _photo, ...m }) => m); // drop demo rows + heavy base64 photos
@@ -253,6 +273,7 @@ function cloudDump() {
 
 function queueCloudSave() {
   if (!cloudEnabled()) return;
+  _editSeq += 1;
   // There are local changes not yet confirmed by the cloud → badge "unsynced".
   localStorage.setItem(PENDING_KEY, "1");
   try { window.dispatchEvent(new CustomEvent("dp:syncstatus")); } catch {}
@@ -264,6 +285,7 @@ function queueCloudSave() {
       const { codesDb } = await import("./db.js");
       if (!codesDb.saveGym) { localStorage.removeItem(PENDING_KEY); return; }
       const dump = cloudDump();
+      const seq = _editSeq;
       // saveGym resolves { ok:false } instead of throwing on failure — only a
       // confirmed push may clear the pending flag (a silent false here used
       // to show "synced" while the data never left this device).
@@ -273,7 +295,7 @@ function queueCloudSave() {
         else setSyncState("error");
         return;
       }
-      markSaved();
+      markSaved(seq);
     } catch (err) {
       setSyncState("error"); // pending flag stays set → retried by sync loop / online event
       console.warn("[GymOS] cloud save skipped:", err && err.message);
@@ -303,10 +325,7 @@ function mergeTombstones(a, b) {
 function mergeStates(local, cloud, tombstones) {
   const result = {};
   COLLECTIONS.forEach((c) => {
-    if (c === "checkins" || c === "notifications") {
-      result[c] = local[c] || []; // local-only logs
-      return;
-    }
+    if (LOCAL_ONLY.has(c)) return;
     const tomb = tombstones[c] || {};
     const ex = local[c] || [];
     const inc = cloud[c] || [];
@@ -344,8 +363,11 @@ async function syncNow() {
   try {
     const { codesDb } = await import("./db.js");
     if (!codesDb.saveGym) return;
-    const local = cloudDump();
+    const account = currentAccountId();
     const cloudRes = await codesDb.loadGym(lic.code);
+    // The user signed in to another gym while we were waiting: this answer
+    // belongs to the previous one.
+    if (account !== currentAccountId() || lic.code !== JSON.parse(localStorage.getItem("dp_license") || "null")?.code) return;
     if (cloudRes && cloudRes.auth) {
       // G7: انتهت الجلسة — لا تقرأ السحابة كأنها فارغة ولا تدفع شيئاً.
       // دفع الكاش المحلي كاملاً فوق سحابة غير مقروءة كان سيطغى على أجهزة أخرى.
@@ -354,6 +376,9 @@ async function syncNow() {
       return;
     }
     const cloud = cloudRes && cloudRes.data ? cloudRes.data : null;
+    // Read local data only now, after the wait. From here to the write below
+    // nothing awaits, so an edit made during the download cannot be overwritten.
+    const local = cloudDump();
     let merged, mergedTomb;
     if (cloud) {
       mergedTomb = mergeTombstones(local._tombstones, cloud._tombstones);
@@ -365,12 +390,17 @@ async function syncNow() {
     _suppressCloud = true;
     COLLECTIONS.forEach((c) => {
       if (!(c in merged)) return;
-      const next = merged[c];
       const cur = read(c);
+      // Photos are never uploaded, so the merged rows lack them: put them back.
+      const photos = c === "members" ? new Map(cur.filter((m) => "photo" in m).map((m) => [m.id, m.photo])) : null;
+      const next = photos
+        ? merged[c].map((m) => (!m.photo && photos.has(m.id) ? { ...m, photo: photos.get(m.id) } : m))
+        : merged[c];
       if (cur.length !== next.length || JSON.stringify(cur) !== JSON.stringify(next)) write(c, next);
     });
     writeTomb(mergedTomb);
     _suppressCloud = false;
+    const seq = _editSeq;
     const push = {};
     COLLECTIONS.forEach((c) => { if (c in merged) push[c] = merged[c]; });
     push._tombstones = mergedTomb;
@@ -383,7 +413,7 @@ async function syncNow() {
       else setSyncState("error");
       return;
     }
-    markSaved();
+    markSaved(seq);
   } catch (e) {
     setSyncState("error");
     console.warn("[GymOS] sync failed:", e && e.message);
@@ -506,10 +536,32 @@ function checkinSeries(rows, days) {
   });
 }
 
+/* Restoring a row is a new edit. With its old timestamp it loses to the
+   tombstone left when it was deleted, and the next sync erased the whole backup. */
+function restoredRow(row, tombs) {
+  return { ...row, updatedAt: Math.max(Date.now(), (Number(tombs?.[row.id]) || 0) + 1) };
+}
+
+/** Live membership status — not the stored field, which goes stale the moment a
+ *  membership expires. A freeze stops the clock (its days are kept in
+ *  remainingDays), so a frozen member never counts as expired. */
+export function memberStatus(m) {
+  if (m.status === "frozen") return "frozen";
+  if (Date.now() > m.expiresAt) return "expired";
+  return m.status === "trial" ? "trial" : "active";
+}
+
+/** When the paid time ends; for a frozen member, if it resumed right now. */
+export function paidUntil(m) {
+  return m.status === "frozen" && m.remainingDays != null
+    ? Date.now() + Number(m.remainingDays) * 86400000 : m.expiresAt;
+}
+
 export const store = {
   sortMembers,
   all(col) {
     if (!COLLECTIONS.includes(col)) throw new Error(`Unknown collection: ${col}`);
+    if (col === "audit_log") return readAudit();
     const key = memColKey(col);
     const raw = localStorage.getItem(key);
     if (raw !== null) return read(col);
@@ -526,6 +578,7 @@ export const store = {
         // مكانها، والبيانات الموجودة في نطاق الحساب لا تُستبدل أبداً.
         let imported = false;
         for (const c of [...COLLECTIONS, "tombstones"]) {
+          if (c === "audit_log") continue; // mixed accounts — readAudit() filters it
           const legacyRaw = localStorage.getItem(PREFIX + c);
           const targetKey = c === "tombstones" ? memTombKey() : memColKey(c);
           if (legacyRaw === null || localStorage.getItem(targetKey) !== null) continue;
@@ -545,7 +598,7 @@ export const store = {
     // (Alex Mercer, Sarah Connor…) confused real gym owners and could leak into
     // their cloud on first sync. Legacy pre-account data still migrates above.
     localStorage.setItem(memColKey(col), "[]");
-    if (COLLECTIONS.every((c) => localStorage.getItem(memColKey(c)) !== null)) localStorage.setItem(memSeededKey(), "1");
+    if (COLLECTIONS.every((c) => c === "audit_log" || localStorage.getItem(memColKey(c)) !== null)) localStorage.setItem(memSeededKey(), "1");
     return [];
   },
 
@@ -571,13 +624,42 @@ export const store = {
     return copied;
   },
 
+  /* Older versions let a code sign in without writing a session, so its rows
+     went to the shared dp_<collection> keys and the next gym on the device saw
+     and uploaded them. Give such a device its session and move the visible rows
+     into the code's own namespace: newest version of each row wins, nothing is
+     removed. Must run before the first read of the app. */
+  ensureCodeSession() {
+    let lic = null;
+    try { lic = JSON.parse(localStorage.getItem("dp_license") || "null"); } catch { /* corrupt licence */ }
+    if (!lic?.code || readSession()) return false;
+    const bare = Object.fromEntries(COLLECTIONS.map((c) => [c, read(c)])); // no session yet → shared keys
+    const bareTomb = readTomb();
+    const bareAudit = parseList(localStorage.getItem(LEGACY_AUDIT_KEY)) || [];
+    if (!writeSession(codeSessionFromRecord(lic))) return false;
+
+    const tomb = mergeTombstones(readTomb(), bareTomb);
+    const mine = Object.fromEntries(COLLECTIONS.map((c) => [c, read(c)]));
+    const merged = mergeStates(mine, bare, tomb);
+    const byId = (a, b) => [...new Map([...b, ...a].map((x) => [x.id, x])).values()];
+    merged.checkins = byId(mine.checkins, bare.checkins);
+    merged.notifications = byId(mine.notifications, bare.notifications);
+    merged.audit_log = byId(mine.audit_log, bareAudit.filter((l) => l?.userId === "unknown"))
+      .sort((a, b) => b.ts - a.ts);
+    COLLECTIONS.forEach((c) => localStorage.setItem(memColKey(c), JSON.stringify(merged[c])));
+    writeTomb(tomb);
+    localStorage.setItem(memSeededKey(), "1");
+    localStorage.setItem("dp_legacy_migrated", "1"); // the shared rows are claimed
+    return true;
+  },
+
   subscribe(col, cb) {
     if (!listeners.has(col)) listeners.set(col, new Set());
     listeners.get(col).add(cb);
     return () => listeners.get(col).delete(cb);
   },
 
-  insert(col, data) {
+  insert(col, data, { autoLedger = true } = {}) {
     if (!requireWrite(`add ${col}`)) return null;
     const item = { id: uid(col[0]), createdAt: Date.now(), updatedAt: Date.now(), ...data };
     const list = this.all(col);
@@ -587,7 +669,7 @@ export const store = {
     auditLog("create", col, item.id, { after: item });
 
     // Auto ledger entry when a paying member joins
-    if (col === "members" && Number(data.paidAmount) > 0) {
+    if (autoLedger && col === "members" && Number(data.paidAmount) > 0) {
       this.insert("ledger", {
         type: "revenue",
         amount: Number(data.paidAmount),
@@ -652,6 +734,7 @@ export const store = {
     const now = Date.now();
     const tomb = readTomb();
     COLLECTIONS.forEach((c) => {
+      if (c === "audit_log") return; // the record of who did what survives a reset
       (read(c) || []).forEach((item) => {
         if (item && item.id) { tomb[c] = tomb[c] || {}; tomb[c][item.id] = now; }
       });
@@ -673,10 +756,19 @@ export const store = {
 
   importAll(dump) {
     if (!requireWrite("import a backup")) return false;
-    if (!dump || !dump.data) throw new Error("Invalid backup file");
-    Object.entries(dump.data).forEach(([col, list]) => {
-      if (COLLECTIONS.includes(col)) write(col, Array.isArray(list) ? list : []);
+    if (!dump || typeof dump.data !== "object" || !dump.data) throw new Error("Invalid backup file");
+    const entries = Object.entries(dump.data).filter(([col, list]) => COLLECTIONS.includes(col) && Array.isArray(list));
+    if (!entries.length) throw new Error("Invalid backup file");
+    const tomb = readTomb();
+    entries.forEach(([col, list]) => {
+      if (col === "audit_log") {
+        const known = new Set(readAudit().map((l) => l.id));
+        writeAudit([...readAudit(), ...list.filter((l) => l?.id && !known.has(l.id))].sort((a, b) => b.ts - a.ts).slice(0, AUDIT_MAX));
+        return;
+      }
+      write(col, list.filter((x) => x && typeof x === "object").map((x) => restoredRow(x, tomb[col])));
     });
+    return true;
   },
 
   // ---------- Excel / CSV Export & Import ----------
@@ -762,6 +854,7 @@ export const store = {
 
           for (const sheetName of workbook.SheetNames) {
             const col = sheetName.toLowerCase();
+            if (col === "audit_log") continue; // a history, not data to edit back in
             if (!COLLECTIONS.includes(col)) {
               results.errors.push(`Sheet "${sheetName}" is not a recognized collection (${COLLECTIONS.join(', ')})`);
               continue;
@@ -788,7 +881,8 @@ export const store = {
                 }
               } else if (!exists) {
                 if (!dryRun) {
-                  this.insert(col, row);
+                  // Money rows have their own sheet: no automatic ledger entry here.
+                  this.insert(col, restoredRow(row, readTomb()[col]), { autoLedger: false });
                   results.added++;
                 }
               } else {
@@ -825,13 +919,6 @@ export const store = {
     const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
     const lastMonthStart = new Date(monthStart); lastMonthStart.setMonth(monthStart.getMonth() - 1);
 
-    // Live status derived from expiresAt/frozen — NOT the stored field (which is
-    // only ever set at insert and goes stale the moment a membership expires).
-    const effStatus = (m) =>
-      Date.now() > m.expiresAt ? "expired"
-      : m.status === "frozen" ? "frozen"
-      : (m.status === "trial" && Date.now() <= m.expiresAt ? "trial" : "active");
-
     const revenueBetween = (from, to) =>
       ledger.filter((l) => l.type === "revenue" && l.date >= from && l.date < to)
             .reduce((s, l) => s + Number(l.amount || 0), 0);
@@ -841,9 +928,9 @@ export const store = {
     const growth = lastMonthRev > 0 ? ((thisMonthRev - lastMonthRev) / lastMonthRev) * 100 : (thisMonthRev > 0 ? 100 : 0);
 
      return {
-       activeMembers: members.filter((m) => effStatus(m) === "active").length,
-       endedToday: members.filter((m) => effStatus(m) === "expired" && m.expiresAt >= startOfToday.getTime()).length,
-       totalExpired: members.filter((m) => effStatus(m) === "expired").length,
+       activeMembers: members.filter((m) => memberStatus(m) === "active").length,
+       endedToday: members.filter((m) => memberStatus(m) === "expired" && m.expiresAt >= startOfToday.getTime()).length,
+       totalExpired: members.filter((m) => memberStatus(m) === "expired").length,
        maintAlerts: devices.filter((d) => d.maintenanceStatus !== "completed").length,
        revenueThisMonth: thisMonthRev,
       revenueGrowthPct: Math.round(growth * 10) / 10,

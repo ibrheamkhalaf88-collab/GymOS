@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ============================================================
 // release.mjs — one-shot release for digital-pulse.
-// Keeps the 7 version files in lockstep (memory rule: they MUST match):
-//   package.json / android build.gradle / js/config.js / scripts/build.js
+// Keeps the 6 version files in lockstep (memory rule: they MUST match):
+//   package.json / android build.gradle / js/config.js
 //   / sw.js (dp-cache-vN) / tests/phase-d-features.test.mjs / index.html
 // Then: npm test -> commit -> tag -> push -> watch CI -> verify release asset.
 //
@@ -64,7 +64,6 @@ const edits = [
   { f: 'package.json', s: [`"version": "${verOld}"`], r: [`"version": "${verNew}"`] },
   { f: 'android/app/build.gradle', s: [`versionCode ${codeOld}`, `versionName "${verOld}"`], r: [`versionCode ${codeNew}`, `versionName "${verNew}"`] },
   { f: 'js/config.js', s: [`appVersion: "${verOld}"`], r: [`appVersion: "${verNew}"`] },
-  { f: 'scripts/build.js', s: [`appVersion: "${verOld}"`], r: [`appVersion: "${verNew}"`] },
   { f: 'sw.js', s: [`dp-cache-v${cacheOld}`], r: [`dp-cache-v${cacheNew}`] },
   { f: 'tests/phase-d-features.test.mjs', s: [esc(verOld), `"${verOld}"`, verOld, `versionCode ${codeOld}`, `dp-cache-v${cacheOld}`], r: [esc(verNew), `"${verNew}"`, verNew, `versionCode ${codeNew}`, `dp-cache-v${cacheNew}`] },
   { f: 'index.html', s: [`'v${verOld}'`, `"v${verOld}"`], r: [`'v${verNew}'`, `"v${verNew}"`] },
@@ -86,7 +85,6 @@ if (!DRY) {
     ['android/app/build.gradle', `versionCode ${codeNew}`],
     ['android/app/build.gradle', `versionName "${verNew}"`],
     ['js/config.js', `appVersion: "${verNew}"`],
-    ['scripts/build.js', `appVersion: "${verNew}"`],
     ['sw.js', `dp-cache-v${cacheNew}`],
     ['tests/phase-d-features.test.mjs', esc(verNew)],
     ['index.html', `v${verNew}`],
@@ -96,14 +94,14 @@ if (!DRY) {
   const stale = ['package.json', 'android/app/build.gradle', 'js/config.js', 'sw.js', 'index.html'].filter(f => read(f).includes(verOld));
   if (stale.length) { log(`VERIFY FAIL: old version still present in: ${stale.join(', ')}`); bad++; }
   if (bad) { log('Aborting: verification failed. Fix manually or git checkout .'); process.exit(1); }
-  log('Verify: all 7 files in lockstep ✓');
+  log('Verify: all 6 files in lockstep ✓');
 
   // ---------- 6. tests ----------
   log('Running npm test ...');
   execSync('npm test', { cwd: ROOT, stdio: 'inherit' });
 
   // ---------- 7. commit + tag ----------
-  execSync(`git add package.json android/app/build.gradle js/config.js scripts/build.js sw.js tests/phase-d-features.test.mjs index.html scripts/release.mjs .opencode/command/release.md`, { cwd: ROOT });
+  execSync(`git add package.json android/app/build.gradle js/config.js sw.js tests/phase-d-features.test.mjs index.html scripts/release.mjs .opencode/command/release.md`, { cwd: ROOT });
   execSync(`git commit -m "chore(release): ${verNew} (versionCode ${codeNew}, cache v${cacheNew})"`, { cwd: ROOT, stdio: 'inherit' });
   execSync(`git tag v${verNew}`, { cwd: ROOT });
   log(`Committed + tagged v${verNew}`);

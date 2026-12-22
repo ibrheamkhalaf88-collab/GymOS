@@ -3,17 +3,26 @@
 // Screens: dashboard / roster / hardware / ledger / reports / profile
 // ============================================================
 
-import { store, PLANS, planPrices, savePlanPrices } from "./store.js";
+import { store, PLANS, planPrices, savePlanPrices, memberStatus as effStatus, paidUntil } from "./store.js";
 import { clearJwt, getJwt } from "./db.js";
 import { license } from "./license.js";
 import { i18n, currentLang } from "./i18n.js";
 import { showToast, openModal, confirmDialog, fmt, initials, escapeHtml } from "./ui.js";
-import { sanitizeName, sanitizeAmount, sanitizePhone, validatePassword } from "./validate.js";
+import { sanitizeName, sanitizeAmount, sanitizePhone, validatePassword, csvCell } from "./validate.js";
 import { appConfig } from "./config.js";
 import { install as installAccess, requireWrite } from "./access.js";
 import { isNativeApp } from "./native-oauth.js";
 import { isNewer, pickApkAsset, normalizeTag } from "./version.js";
 import "./sync-status-ui.js";
+
+// Before anything reads the store: a licence without a session must not use the
+// data keys shared by every gym on this device.
+store.ensureCodeSession();
+
+// store.js raises this when the browser refuses a write because storage is full.
+window.addEventListener("dp:storagefull", () => {
+  showToast("الذاكرة ممتلئة — صدّر نسخة احتياطية فوراً / Storage full — export a backup now", "err", 6000);
+});
 
 // Build-time injected commit SHA (set by CI/CD or local build)
 const COMMIT_SHA = (typeof __COMMIT_SHA__ !== "undefined" ? __COMMIT_SHA__ : "local-dev");
@@ -321,11 +330,6 @@ async function initApp() {
   if (loadingOverlay) {
     loadingOverlay.remove();
   }
-  // Surface a full-storage failure so the user can export a backup instead of
-  // silently losing data. (store.js dispatches dp:storagefull on quota exceeded.)
-  window.addEventListener("dp:storagefull", () => {
-    showToast("الذاكرة ممتلئة — صدّر نسخة احتياطية فوراً / Storage full — export a backup now", "err", 6000);
-  });
 }
 
 async function hydrateAuth() {
@@ -392,8 +396,6 @@ async function hydrateAuth() {
     }
   }
 }
-
-// Backward compatibility - alias for existing code (initApp is already defined above)
 
 // Prompt user to enter their gym name
 async function promptGymName(user) {
@@ -552,7 +554,7 @@ function syncExpiryNotifications() {
   const now = Date.now();
   let added = 0;
   store.all("members").forEach((m) => {
-    if (added >= 10 || !m.expiresAt) return;
+    if (added >= 10 || !m.expiresAt || m.status === "frozen") return;
     const left = m.expiresAt - now;
     const within3d = left > 0 && left <= 3 * DAY;
     const expired3d = left <= 0 && left >= -3 * DAY;
@@ -575,10 +577,6 @@ function syncExpiryNotifications() {
   }
 }
 
-function effStatus(m) {
-  if (Date.now() > m.expiresAt) return "expired";
-  return m.status === "frozen" ? "frozen" : (m.status === "trial" && Date.now() <= m.expiresAt ? "trial" : "active");
-}
 // Orphaned/trial accounts sign in without a dp_license record — synthesize one
 // from the demo session so the dashboard & profile always render.
 function effectiveLicense() {
@@ -803,11 +801,11 @@ function viewDashboard() {
   // the last 7 — the owner's daily follow-up list. Each row jumps straight
   // into a WhatsApp message. The full count feeds the stat card.
   const expiringAll = store.all("members")
-    .filter((m) => { const left = m.expiresAt - Date.now(); return left > 0 && left <= 7 * DAY; })
+    .filter((m) => { const left = m.expiresAt - Date.now(); return m.status !== "frozen" && left > 0 && left <= 7 * DAY; })
     .sort((a, b) => a.expiresAt - b.expiresAt);
   const expiring = expiringAll.slice(0, 6);
   const winback = store.all("members")
-    .filter((m) => { const left = m.expiresAt - Date.now(); return left <= 0 && left >= -7 * DAY; })
+    .filter((m) => { const left = m.expiresAt - Date.now(); return m.status !== "frozen" && left <= 0 && left >= -7 * DAY; })
     .sort((a, b) => b.expiresAt - a.expiresAt)
     .slice(0, 6);
   syncExpiryNotifications();
@@ -1820,9 +1818,8 @@ function openGymNameModal() {
 
 // ---------- CSV export members + ledger ----------
 function downloadCSV(filename, headers, rows) {
-  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   // BOM first so Excel reads the Arabic text as UTF-8 instead of mojibake.
-  const csv = "﻿" + [headers.map(esc).join(","), ...rows.map((r) => r.map(esc).join(","))].join("\r\n");
+  const csv = "﻿" + [headers.map(csvCell).join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\r\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -1896,8 +1893,8 @@ function openRenewModal(id) {  const m = store.get("members", id);
       </div>
       <p class="text-[11px] text-muted font-headline uppercase tracking-widest">${t.renew} — Basis / أساس التجديد</p>
       <div class="flex flex-col gap-2">
-        ${m.expiresAt > Date.now() ? `<button type="button" data-base="expiry" class="py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.renew} — من تاريخ الانتهاء (From expiry)</button>` : ""}
-        <button type="button" data-base="today" class="py-3 rounded-xl ${m.expiresAt > Date.now() ? "border border-primary-fixed text-primary-fixed" : "bg-primary-fixed text-black"} font-headline font-bold uppercase text-sm pressable">${t.renew} — من اليوم (From today)</button>
+        ${paidUntil(m) > Date.now() ? `<button type="button" data-base="expiry" class="py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.renew} — من تاريخ الانتهاء (From expiry)</button>` : ""}
+        <button type="button" data-base="today" class="py-3 rounded-xl ${paidUntil(m) > Date.now() ? "border border-primary-fixed text-primary-fixed" : "bg-primary-fixed text-black"} font-headline font-bold uppercase text-sm pressable">${t.renew} — من اليوم (From today)</button>
       </div>
       <div class="flex gap-3 pt-1">
         <button type="button" data-close class="flex-1 py-3 rounded-xl border border-outline-variant text-muted font-bold uppercase text-sm pressable">${t.cancel}</button>
@@ -1911,8 +1908,11 @@ function openRenewModal(id) {  const m = store.get("members", id);
     const fd = new FormData($("#renewForm", mod.el));
     const days = Number(fd.get("days")) || 30;
     const amount = Number(fd.get("amount")) || 0;
-    const base = btn.dataset.base === "today" ? Date.now() : m.expiresAt;
-    store.update("members", id, { expiresAt: base + days * DAY, status: m.plan === "trial" ? "trial" : "active" });
+    const base = btn.dataset.base === "today" ? Date.now() : paidUntil(m);
+    const saved = store.update("members", id, {
+      expiresAt: base + days * DAY, status: m.plan === "trial" ? "trial" : "active", remainingDays: null, frozenAt: null,
+    });
+    if (!saved) return; // access gate opened — don't claim it renewed
     if (amount > 0) {
       store.insert("ledger", { type: "revenue", amount, description: `Renewal: ${m.name}`, category: "subscriptions", date: Date.now() });
     }
@@ -2617,7 +2617,7 @@ function viewReports() {
   const netGrowth = members.filter((m) => m.joinDate >= mStart && m.joinDate < mEnd).length;
   // Count by the actual expiry window (don't trust the stored status, which goes
   // stale once a member is renewed) so past months report correctly.
-  const expiredInMonth = members.filter((m) => m.expiresAt >= mStart && m.expiresAt < mEnd).length;
+  const expiredInMonth = members.filter((m) => m.status !== "frozen" && m.expiresAt >= mStart && m.expiresAt < mEnd).length;
   const activeNow = members.filter((m) => effStatus(m) !== "expired").length;
   const retention = activeNow + expiredInMonth > 0 ? Math.round((activeNow / (activeNow + expiredInMonth)) * 100) : 0;
 
@@ -3238,14 +3238,7 @@ function viewProfile() {
       l.id, new Date(l.ts).toISOString(), l.action, l.collection, l.itemId,
       l.userId, l.userName, l.userEmail, (l.details?.fields || []).join(";")
     ]);
-    const csv = [headers.join(","), ...rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(","))].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `audit-log-${new Date().toISOString().slice(0,10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadCSV(`audit-log-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
     showToast("Audit log exported / تم تصدير السجل");
   });
 
@@ -3333,6 +3326,9 @@ function openChangeCode() {
           REVOKED: "Code has been revoked / الكود ملغي",
           ALREADY_USED: "Code already used on another device / الكود مستخدم على جهاز آخر",
           DEVICE_LIMIT: "Device limit reached / تم الوصول لحد الأجهزة",
+          LOGIN_REQUIRED: "Sign in again, then change the code / سجّل الدخول من جديد ثم غيّر الكود",
+          RATE_LIMITED: "Too many attempts — try again in 15 min / محاولات كثيرة، جرّب بعد 15 دقيقة",
+          NETWORK: "No connection / لا يوجد اتصال",
           ACTIVATION_DISABLED: "Code activation is currently disabled — contact admin / التفعيل عبر الأكواد موقوف حالياً — تواصل مع الإدارة",
           SUSPENDED: "Account suspended by administrator / الحساب موقوف إدارياً",
           SUB_EXPIRED: "Your subscription has expired — please renew / انتهى اشتراكك، يرجى التجديد",
@@ -3344,12 +3340,12 @@ function openChangeCode() {
         return;
       }
       if (res.record) {
-        try { const { license } = await import("./license.js"); license.save(res.record); } catch {}
-        try { const { writeCodeSession } = await import("./session.js"); writeCodeSession(res.record); } catch {}
+        const { installCodeLicence } = await import("./cloud-link.js");
+        installCodeLicence(res.record);
         sessionStorage.setItem("dp_code", res.record.code);
       }
       mod.close();
-      showToast(res.idempotent ? "Already active / مفعّل مسبقاً" : "✅ Activation code updated / تم تحديث كود التفعيل");
+      showToast(res.alreadyUsed ? "Already active / مفعّل مسبقاً" : "✅ Activation code updated / تم تحديث كود التفعيل");
       setTimeout(() => location.reload(), 500);
     } catch {
       msgEl.textContent = "Connection error / خطأ بالاتصال";
@@ -3360,7 +3356,7 @@ function openChangeCode() {
 async function codesDbChangeCode(oldCode, newCode) {
   const { codesDb } = await import("./db.js");
   // Use the activate endpoint with the new code to switch
-  return codesDb.activate(newCode, { deviceId: localStorage.getItem("dp_device_id") || "", deviceName: "Web App" });
+  return codesDb.activate(newCode);
 }
 
 async function codesDbChange(code, cur, next) {
@@ -3457,7 +3453,7 @@ async function configureDriveBackup() {
   if (!L || !L.code) { showToast("No license found / لا يوجد ترخيص", "err"); return; }
   if (!L.data_enabled) { showToast("Cloud sync disabled for this code / السحابة معطّلة لهذا الكود", "err"); return; }
 
-  const apiUrl = (window.appConfig?.apiUrl || "").replace(/\/+$/, "");
+  const apiUrl = (appConfig.apiUrl || "").replace(/\/+$/, "");
   const driveApiUrl = apiUrl.replace("/gymos-api", "/gymos-drive-backup");
 
   // Check current status

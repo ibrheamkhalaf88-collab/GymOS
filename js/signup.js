@@ -6,6 +6,8 @@ import { supabase } from './supabase-client.js';
 import { APP_BASE, appConfig } from './config.js';
 import { isNativeApp, startNativeGoogleOAuth, armNativeOAuthReturn } from './native-oauth.js';
 import { writeSession } from './session.js';
+import { store } from './store.js';
+import { getDeviceId, license } from './license.js';
 
 const $    = (sel, root = document) => root.querySelector(sel);
 const msg  = $('#signupMsg');
@@ -88,7 +90,6 @@ form.addEventListener('submit', async (e) => {
   if (loading) return;
 
   const email = $('#email').value.trim().toLowerCase();
-  const name  = $('#name').value.trim() || email.split('@')[0];
 
   if (!email || !email.includes('@')) {
     setMsg('Invalid email / البريد غير صحيح');
@@ -142,17 +143,17 @@ document.getElementById('verifyOtpBtn').addEventListener('click', async () => {
     const res = await fetch(`${appConfig.apiUrl}/api/auth/verify-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: pendingEmail, code, deviceId: localStorage.getItem('dp_device_id') || '' }),
+      body: JSON.stringify({ email: pendingEmail, code, deviceId: getDeviceId() }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.message || data.error || 'Verification failed');
+    if (!res.ok) throw Object.assign(new Error(data.message || data.error || 'Verification failed'), { code: data.error });
 
     const { setJwt } = await import('./db.js');
     setJwt(data.token);
 
-    writeSession(data.user);
+    store.ensureCodeSession();
+    writeSession({ ...data.user, name: $('#name').value.trim() || data.user?.name });
 
-    const { license } = await import('./license.js');
     license.save(data.record);
 
     localStorage.setItem('dp_license_mode', 'online');
@@ -162,7 +163,9 @@ document.getElementById('verifyOtpBtn').addEventListener('click', async () => {
     setMsg('✓ Verified — welcome! / تم التحقق — أهلاً بك', '#CCFF00');
     setTimeout(() => { window.location.href = 'app.html'; }, 1200);
   } catch (err) {
-    setMsg(`Invalid code — ${err?.message || 'try again'} / رمز خاطئ — حاول مرة ثانية`);
+    setMsg(err?.code === 'INVALID_CODE'
+      ? 'Wrong or expired code / الرمز خاطئ أو منتهي — حاول مرة ثانية'
+      : `${err?.message || 'Verification failed'} / تعذر إكمال التحقق`);
     clearOtpBoxes();
     document.querySelectorAll('.otp-box')[0].focus();
   } finally {

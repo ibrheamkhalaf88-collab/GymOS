@@ -45,8 +45,4 @@ export const appConfig = {
 
   // بيئة التشغيل (للاستخدام في الكود)
   isProduction,
-  
-  // Demo mode: متاح فقط في بيئة التطوير المحلية
-  // في الإنتاج: IS_DEMO سيكون دائماً false ولا يمكن تفعيله
-  demoModeEnabled: !isProduction,
 };

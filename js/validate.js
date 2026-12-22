@@ -51,6 +51,15 @@ export function sanitizeText(raw, maxLen = 200) {
     .slice(0, maxLen);
 }
 
+/** One quoted CSV cell. Names come from people: a cell starting with = + - @
+ *  runs as a formula when Excel opens the file, so it is marked as text
+ *  (numbers and phone numbers are left alone). */
+export function csvCell(v) {
+  let s = String(v ?? "");
+  if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?[\d\s().-]+$/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 /** Password policy: 8..72 chars, at least 1 letter + 1 digit, no leading/trailing spaces */
 export function validatePassword(pw) {
   const s = String(pw ?? "");

@@ -153,10 +153,8 @@ export function requireWrite(what = "") {
 const BRAND = "#CCFF00";
 const INK = "#c4c9ac";
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) =>
-    ({ "&": "&", "<": "<", ">": ">", '"': "\"", "'": "'" }[c]));
-}
+const HTML = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => HTML[c]);
 
 function fmtDate(ts) {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return "";
@@ -340,13 +338,10 @@ export function showGate(access = getAccess()) {
 
       try {
         const { codesDb } = await import('./db.js');
-        const res = await codesDb.verifyClientLogin(code, ""); // No password for activation
+        const res = await codesDb.activate(code);
         if (res.ok) {
-          const { license } = await import('./license.js');
-          license.save(res.record);
-          localStorage.setItem('dp_license_mode', codesDb.mode());
-          const L = license.get();
-          localStorage.setItem('dp_cloud', (codesDb.mode() === 'online' && L && L.data_enabled !== false) ? '1' : '0');
+          const { installCodeLicence } = await import('./cloud-link.js');
+          installCodeLicence(res.record);
           
           msgEl.textContent = "";
           msgEl.style.color = "#CCFF00";
@@ -365,9 +360,11 @@ export function showGate(access = getAccess()) {
         } else {
           const errors = {
             NOT_FOUND: 'Code not found / الكود غير موجود',
-            NOT_ACTIVATED: 'This code was never activated / الكود لم يُفعّل بعد',
-            NO_PASSWORD: 'No password set for this code / لا توجد كلمة سر لهذا الكود',
-            WRONG_PASSWORD: 'Wrong code / الكود خاطئ',
+            REVOKED: 'This code has been revoked / تم إيقاف هذا الكود',
+            ALREADY_USED: 'Code already used / الكود مستخدم من قبل',
+            CODE_BOUND_TO_OTHER: 'This code belongs to another account / الكود مخصص لحساب آخر',
+            CODE_EXPIRED: 'This code has expired / الكود منتهي الصلاحية',
+            DEVICE_LIMIT: 'Device limit reached for this code / تم الوصول لحد الأجهزة',
             RATE_LIMITED: `Too many attempts — wait ${Math.ceil((res.secs || 60) / 60)} min / محاولات كثيرة`,
             SUSPENDED: 'Account suspended by administrator',
             SUB_EXPIRED: 'Your subscription has expired',
@@ -375,7 +372,11 @@ export function showGate(access = getAccess()) {
 
             NETWORK: 'No connection — check your internet / لا يوجد اتصال — افحص الشبكة',
           };
-          msgEl.textContent = errors[res.error] || `Activation failed (${res.error}) / فشل التفعيل`;
+          if (res.error === 'LOGIN_REQUIRED') {
+            msgEl.innerHTML = `<a href="activate.html" style="color:${BRAND};text-decoration:underline">Sign in to activate your code / سجّل الدخول لتفعيل الكود</a>`;
+          } else {
+            msgEl.textContent = errors[res.error] || `Activation failed (${res.error}) / فشل التفعيل`;
+          }
         }
       } catch (err) {
         console.error('[activation] error:', err);

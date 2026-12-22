@@ -243,13 +243,46 @@ function subBlockFromCode(rec: any) {
   };
 }
 
+/* supabase-js reports failures in `error` instead of throwing. Everything that
+   writes a licence or a customer's gym goes through must(), so a failed read is
+   never mistaken for "no data" and a failed write is never reported as done. */
+function must(res: any): any {
+  if (res?.error) throw res.error;
+  return res?.data;
+}
+
 /* All code rows bound to an auth user (owner join by "user:<uuid>" OR the
    lowercased email — the only two formats this server writes). */
 async function ownedCodesFor(user: any): Promise<any[]> {
   const owners = [`user:${user.id}`];
   if (user.email) owners.push(String(user.email).toLowerCase());
-  const { data } = await sb.from("codes").select("*").in("owner", owners);
-  return data || [];
+  return must(await sb.from("codes").select("*").in("owner", owners)) || [];
+}
+
+/* The code a sign-in opens: the newest by activation (or creation, so a paid
+   code the admin just assigned is not hidden behind an older trial). A revoked
+   code never hides another one the customer still holds. */
+function signInCodeOf(rows: any[]): any | null {
+  const at = (r: any) => Date.parse(r.used_at || r.created_at) || 0;
+  const recent = [...(rows || [])].sort((a, b) => at(b) - at(a));
+  return recent.find((r) => !r.revoked) || recent[0] || null;
+}
+
+/* When the subscription this identity already paid for ends, or null. A renewal
+   extends from here. The code row decides; user_metadata is only a fallback for
+   accounts that never had a code, and it is capped because the signed-in user
+   can edit their own metadata (supabase.auth.updateUser). */
+const META_CARRY_MAX_MS = 366 * DAY_MS;
+function currentEndOf(ownedRows: any[], meta: any, now: number): number | null {
+  const live = (ownedRows || []).filter((r) => r.used && !r.revoked);
+  if (live.length) {
+    const ends = live.map(expiryMs).filter((e): e is number => e != null && e > now);
+    return ends.length ? Math.max(...ends) : null;
+  }
+  const end = parseWhen(meta?.subEnd);
+  if (end == null || end <= now || metaTier(meta) === "lifetime") return null;
+  if (end - (parseWhen(meta?.subStart) ?? now) > LIFETIME_MIN_MS) return null;
+  return Math.min(end, now + META_CARRY_MAX_MS);
 }
 
 // For gym data, sync-on codes share one row (device_id ''); sync-off codes
@@ -262,9 +295,11 @@ async function ownedCodesFor(user: any): Promise<any[]> {
 // select("*") so newly added columns ride along without editing this list.
 // Placed AFTER expiryMs() — function temps would hoist anyway, but reading
 // order matters for humans.
+// A failed lookup THROWS (→ 500): reporting it as "revoked" would lock a paying
+// customer out of their gym because of a passing database error.
 async function codeFlags(p: any): Promise<{ sync: boolean; data: boolean; revoked: boolean; expired: boolean; suspended: boolean }> {
   if (!p || !p.code) return { sync: true, data: true, revoked: true, expired: false, suspended: false };
-  const { data: rec } = await sb.from("codes").select("*").eq("code", p.code).maybeSingle();
+  const rec = must(await sb.from("codes").select("*").eq("code", p.code).maybeSingle());
   return {
     sync: rec ? (rec.sync_enabled !== false) : true,
     data: rec ? (rec.data_enabled !== false) : true,
@@ -295,12 +330,51 @@ const otpDigits = () => {
   return String(buf[0] % 1000000).padStart(6, "0");
 };
 
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+async function issueOtp(email: string): Promise<string> {
+  // Only the newest code is valid; stacked live codes multiply a guesser's odds.
+  must(await sb.from("otp_codes").update({ used: true }).eq("email", email).eq("used", false));
+  const code = otpDigits();
+  must(await sb.from("otp_codes").insert({ email, code, expires_at: iso(Date.now() + OTP_TTL_MS) }));
+  return code;
+}
+/* Spend the live code for an email. Wrong guesses are counted on the row itself
+   (the in-memory limiters reset with every isolate and are per IP), and the code
+   dies after OTP_MAX_ATTEMPTS. Both updates are conditional on what was read, so
+   parallel guesses cannot share one attempt and one code cannot be spent twice. */
+async function consumeOtp(email: string, code: string): Promise<boolean> {
+  const row = must(await sb.from("otp_codes").select("*").eq("email", email).eq("used", false)
+    .gt("expires_at", iso(Date.now())).order("created_at", { ascending: false }).limit(1).maybeSingle());
+  if (!row) return false;
+  const attempts = Number(row.attempts) || 0;
+  if (attempts >= OTP_MAX_ATTEMPTS) return false;
+  const right = safeEqual(String(row.code), code);
+  const patch = right ? { used: true } : { attempts: attempts + 1 };
+  const hit = must(await sb.from("otp_codes").update(patch)
+    .eq("id", row.id).eq("used", false).eq("attempts", attempts).select("id"));
+  return right && !!hit?.length;
+}
+
+const SMTP_FROM = "digitalpulse.ps@gmail.com";
+const smtpPassword = () => Deno.env.get("SMTP_PASS") || Deno.env.get("smtp_pass") || "";
+async function sendCodeMail(pass: string, to: string, subject: string, heading: string, title: string, hint: string, code: string) {
+  const nodemailer = await import("npm:nodemailer@6.10.0");
+  const transport = nodemailer.default.createTransport({
+    host: "smtp.gmail.com", port: 465, secure: true, auth: { user: SMTP_FROM, pass },
+  });
+  await transport.sendMail({
+    from: SMTP_FROM, to, subject,
+    html: `<div style="background:#0a0a0a;padding:36px 12px;text-align:center;"><div style="max-width:480px;margin:0 auto;background:#000;border:1px solid #444933;border-radius:14px;padding:34px 24px;"><p style="color:#C3F400;font-family:Arial,sans-serif;font-size:22px;font-weight:bold;margin:12px 0;">${heading}</p><h2 style="color:#fff;font-size:19px;margin:12px 0;" dir="rtl">${title}</h2>${hint ? `<p style="color:#c4c9ac;font-size:14px;margin:8px 0;" dir="rtl">${hint}</p>` : ""}<p style="color:#CCFF00;font-size:36px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${code}</p><p style="color:#5a5e4a;font-size:12px;margin:0;" dir="rtl">إذا لم تطلب هذا الرمز، تجاهل هذا البريد.</p></div></div>`,
+  });
+}
+
 // Every code row, paged past PostgREST's 1000-row response cap.
 async function fetchAllCodes(): Promise<any[]> {
   const out: any[] = [];
   const PAGE = 1000;
   for (let from = 0; from < 100000; from += PAGE) {
-    const { data, error } = await sb.from("codes").select("*").range(from, from + PAGE - 1);
+    const { data, error } = await sb.from("codes").select("*").order("code").range(from, from + PAGE - 1);
     if (error) throw error;
     out.push(...(data || []));
     if (!data || data.length < PAGE) break;
@@ -319,6 +393,15 @@ async function fetchAllUsers(): Promise<any[]> {
   }
   return users;
 }
+
+async function userByEmail(email: string): Promise<any | null> {
+  return (await fetchAllUsers()).find((u: any) => String(u.email || "").toLowerCase() === email) || null;
+}
+async function codesOfEmail(email: string, user: any | null): Promise<any[]> {
+  return user ? await ownedCodesFor(user) : must(await sb.from("codes").select("*").eq("owner", email)) || [];
+}
+// bcrypt reads 72 BYTES; anything longer would be silently truncated.
+const passwordFits = (pw: string) => pw.length >= 8 && new TextEncoder().encode(pw).length <= 72;
 
 // Build a subscription block for user_metadata from a desired tier + days.
 // subEnd is computed from NOW so "stays open N days" always holds.
@@ -520,12 +603,8 @@ const clearCode = (code: string) => actLimiter.clear(code);
 // deviceId check — this cap just blunts brute-force noise on the endpoint.
 const refreshLimiter = limiter(30, LOCK_MS);
 
-// free-trial issuance cap — deviceId is client-controlled and clearable, so the
-// per-IP cap is the real anti-abuse boundary. Keyed by clientIp (never per "TRIAL").
-const TRIAL_WINDOW_MS = 24 * 60 * 60 * 1000;
-const trialLimiter = limiter(3, TRIAL_WINDOW_MS, 2000);
-const tooManyTrials = (ip: string) => trialLimiter.blocked(ip);
-const noteTrial = (ip: string) => trialLimiter.hit(ip);
+// Public contact form: one visitor cannot flood the admin inbox.
+const contactLimiter = limiter(5, 60 * 60 * 1000, 2000);
 
 // Admin API rate limiters — stricter limits for sensitive admin operations
 const ADMIN_WINDOW_MS = 60 * 1000; // 1 minute window
@@ -700,103 +779,98 @@ async function runUserOp(userId, body, req, origin) {
           // allow read-only-ish ops? suspend/terminate/delete are blocked; others allowed but logged
           if (["suspend","terminate","delete"].includes(op)) return json({ error: "FORBIDDEN", message: "Cannot modify the sole admin account" }, 403, origin);
         }
-        const { data: codeRows } = await sb.from("codes").select("*").or(`owner.eq.user:${userId},owner.eq.${String(existing.email || "").toLowerCase()}`);
-        const primary = pickPrimaryCode(codeRows || []);
+        const codeRows = await ownedCodesFor(existing);
+        const primary = pickPrimaryCode(codeRows);
+        const saveCode = async (patch: any) => { if (primary) must(await sb.from("codes").update(patch).eq("code", primary.code)); };
+        const saveMeta = async (attrs: any) => { must(await sb.auth.admin.updateUserById(userId, attrs)); };
         const before = accountStatusOf(primary, existing.user_metadata || {}, { appSuspended: !!existing.app_metadata?.suspended });
         let after: any = before;
         let action = op;
 
         if (op === "suspend") {
           const meta = { ...existing.app_metadata, suspended: true };
-          await sb.auth.admin.updateUserById(userId, { app_metadata: meta });
+          await saveMeta({ app_metadata: meta });
           // v1.4.9 security fix (QA A3 finding #2): mirror suspension to ALL
           // owned codes, not just the primary — a suspended user could
           // otherwise still log in through a secondary code they own.
           const ownedCodes = (codeRows || []).map((c: any) => c.code).filter(Boolean);
           if (ownedCodes.length) {
-            await sb.from("codes").update({ account_suspended: true, suspended_at: new Date().toISOString(), suspended_by: ADMIN_EMAIL }).in("code", ownedCodes);
+            must(await sb.from("codes").update({ account_suspended: true, suspended_at: new Date().toISOString(), suspended_by: ADMIN_EMAIL }).in("code", ownedCodes));
           }
           action = "suspend_user";
         } else if (op === "reactivate") {
           const meta = { ...existing.app_metadata, suspended: false };
-          await sb.auth.admin.updateUserById(userId, { app_metadata: meta });
+          await saveMeta({ app_metadata: meta });
           const ownedCodes = (codeRows || []).map((c: any) => c.code).filter(Boolean);
           if (ownedCodes.length) {
-            await sb.from("codes").update({ account_suspended: false, suspended_at: null, suspended_by: null }).in("code", ownedCodes);
+            must(await sb.from("codes").update({ account_suspended: false, suspended_at: null, suspended_by: null }).in("code", ownedCodes));
           }
           action = "reactivate_user";
         } else if (op === "terminate") {
           // expire now: code row + metadata
-          if (primary) {
-            const p = codeWindowPatch(primary, Date.now());
-            await sb.from("codes").update(p).eq("code", primary.code);
-          }
+          await saveCode(codeWindowPatch(primary, Date.now()));
           const meta = { ...(existing.user_metadata || {}) };
           meta.subscription = "none"; meta.subTier = "none"; meta.subEnd = new Date().toISOString(); meta.days = 0;
-          await sb.auth.admin.updateUserById(userId, { user_metadata: meta });
+          await saveMeta({ user_metadata: meta });
           action = "terminate_subscription";
         } else if (op === "set_unlimited") {
-          if (primary) await sb.from("codes").update({ tier: "lifetime", days: 0 }).eq("code", primary.code);
+          await saveCode({ tier: "lifetime", days: 0, used: true });
           const meta = { ...(existing.user_metadata || {}) };
           meta.subscription = "active"; meta.subTier = "lifetime"; meta.subEnd = null; meta.days = 0;
-          await sb.auth.admin.updateUserById(userId, { user_metadata: meta });
+          await saveMeta({ user_metadata: meta });
           action = "set_unlimited";
         } else if (op === "set_plan") {
           const tier = ["trial","monthly","yearly","lifetime"].includes(body?.tier) ? body.tier : "monthly";
-          const days = tier === "lifetime" ? 0 : tier === "yearly" ? 365 : tier === "trial" ? 30 : 30;
-          if (primary) await sb.from("codes").update({ tier, days }).eq("code", primary.code);
+          const days = tier === "lifetime" ? 0 : tier === "yearly" ? 365 : 30;
+          // The new plan starts now. Keeping the old used_at made a customer who
+          // joined months ago expire the moment the admin set a monthly plan.
+          await saveCode({ tier, days, used: true, used_at: iso(Date.now()) });
           const meta = { ...(existing.user_metadata || {}) };
           meta.subscription = tier === "lifetime" ? "active" : tier;
-          meta.subTier = tier; meta.days = days;
+          meta.subTier = tier; meta.days = days; meta.subStart = iso(Date.now());
           if (tier !== "lifetime") meta.subEnd = new Date(Date.now() + days * DAY_MS).toISOString();
           else meta.subEnd = null;
-          await sb.auth.admin.updateUserById(userId, { user_metadata: meta });
+          await saveMeta({ user_metadata: meta });
           action = "set_plan";
         } else if (op === "adjust_days") {
           // server-clock math on the active CODE row (used_at/days)
           const n = Math.floor(Number(body?.days) || 0);
+          // "Add 7 days" on a lifetime licence used to turn it into a 7-day one.
+          if (before.unlimited) return json({ error: "ALREADY_UNLIMITED" }, 409, origin);
           if (primary) {
             const end = expiryMs(primary);
             const base = (end != null && end > Date.now()) ? end : Date.now();
             const newEnd = base + n * DAY_MS;
-            const p = codeWindowPatch(primary, newEnd);
-            await sb.from("codes").update(p).eq("code", primary.code);
+            await saveCode(codeWindowPatch(primary, newEnd));
           }
           const meta = { ...(existing.user_metadata || {}) };
           const curEnd = parseWhen(meta.subEnd);
           const fake = curEnd != null && (meta.subTier === "lifetime" || (curEnd - (parseWhen(meta.subStart) ?? Date.now())) > LIFETIME_MIN_MS);
           const base = (!fake && curEnd != null && curEnd > Date.now()) ? curEnd : Date.now();
           meta.subEnd = new Date(base + n * DAY_MS).toISOString();
-          await sb.auth.admin.updateUserById(userId, { user_metadata: meta });
+          await saveMeta({ user_metadata: meta });
           action = "adjust_days";
         } else if (op === "set_remaining") {
           const n = Math.max(0, Math.floor(Number(body?.days) || 0));
           const newEnd = Date.now() + n * DAY_MS;
-          if (primary) {
-            const p = codeWindowPatch(primary, newEnd);
-            await sb.from("codes").update(p).eq("code", primary.code);
-          }
+          await saveCode(codeWindowPatch(primary, newEnd));
           const meta = { ...(existing.user_metadata || {}) };
           meta.subEnd = new Date(newEnd).toISOString();
-          await sb.auth.admin.updateUserById(userId, { user_metadata: meta });
+          await saveMeta({ user_metadata: meta });
           action = "set_remaining";
         } else if (op === "set_end") {
           const endMs = parseWhen(body?.end) ?? Date.now();
-          if (primary) {
-            const p = codeWindowPatch(primary, endMs);
-            await sb.from("codes").update(p).eq("code", primary.code);
-          }
+          await saveCode(codeWindowPatch(primary, endMs));
           const meta = { ...(existing.user_metadata || {}) };
           meta.subEnd = new Date(endMs).toISOString();
-          await sb.auth.admin.updateUserById(userId, { user_metadata: meta });
+          await saveMeta({ user_metadata: meta });
           action = "set_end";
         } else {
           return json({ error: "INVALID_OP" }, 400, origin);
         }
 
         // refresh primary after mutation for `after`
-        const { data: codeRows2 } = await sb.from("codes").select("*").or(`owner.eq.user:${userId},owner.eq.${String(existing.email || "").toLowerCase()}`);
-        const primary2 = pickPrimaryCode(codeRows2 || []);
+        const primary2 = pickPrimaryCode(await ownedCodesFor(existing));
         const { data: ed2 } = await sb.auth.admin.getUserById(userId);
         after = accountStatusOf(primary2, ed2?.user?.user_metadata || {}, { appSuspended: !!ed2?.user?.app_metadata?.suspended });
         await logAdminAction(ADMIN_EMAIL, action, "user", userId, { op, before, after, reason: body?.reason || null }, req);
@@ -930,16 +1004,12 @@ async function handler(req: Request): Promise<Response> {
       // renewal: preserve remaining days of the previous licence
       const now = Date.now();
       let usedAtMs = now;
-      if (identity.kind === "code") {
-        const { data: oldRec } = await sb.from("codes").select("*").eq("code", identity.code).maybeSingle();
-        const oldEnd = oldRec ? expiryMs(oldRec) : null;
-        if (oldEnd != null && oldEnd > now) usedAtMs = oldEnd; // backdate so window extends from old end
-      } else if (identity.kind === "email") {
-        const oldEnd = parseWhen(identity.meta?.subEnd);
-        const start = parseWhen(identity.meta?.subStart);
-        const fakeLifetime = oldEnd != null && (identity.meta?.subTier === "lifetime" || (oldEnd - (start ?? now)) > LIFETIME_MIN_MS);
-        if (oldEnd != null && !fakeLifetime && oldEnd > now) usedAtMs = oldEnd;
-      }
+      const ownedBefore: any[] = identity.kind === "email"
+        ? (await ownedCodesFor({ id: identity.id, email: identity.email })).filter((r: any) => r.code !== rec.code)
+        : must(await sb.from("codes").select("*").eq("code", identity.code)) || [];
+      // start the new window where the old one ends
+      const oldEnd = currentEndOf(ownedBefore, identity.kind === "email" ? identity.meta : null, now);
+      if (oldEnd != null) usedAtMs = oldEnd;
 
       // atomic claim
       const claimUpdate: any = {
@@ -961,16 +1031,15 @@ async function handler(req: Request): Promise<Response> {
         // email holders: find their most recent used code (if any) as the source
         let srcCode = oldCode;
         if (!srcCode && identity.kind === "email") {
-          const rows = await ownedCodesFor({ id: identity.id, email: identity.email });
-          const used = rows.filter((r: any) => r.used && !r.revoked && r.code !== newRec.code)
+          const used = ownedBefore.filter((r: any) => r.used && !r.revoked)
             .sort((a: any, b: any) => (Date.parse(b.used_at) || 0) - (Date.parse(a.used_at) || 0));
           srcCode = used[0]?.code || null;
         }
         if (srcCode && srcCode !== newRec.code) {
-          const { data: gymRows } = await sb.from("gyms").select("*").eq("code", srcCode);
+          const gymRows = must(await sb.from("gyms").select("*").eq("code", srcCode));
           if (gymRows && gymRows.length) {
             for (const g of gymRows) {
-              await sb.from("gyms").upsert({ code: newRec.code, device_id: g.device_id, data: g.data, saved_at: g.saved_at }, { onConflict: "code,device_id" });
+              must(await sb.from("gyms").upsert({ code: newRec.code, device_id: g.device_id, data: g.data, saved_at: g.saved_at }, { onConflict: "code,device_id" }));
             }
             dataMoved = true;
           }
@@ -987,14 +1056,8 @@ async function handler(req: Request): Promise<Response> {
       if (identity.kind === "email") {
         const meta = identity.meta || {};
         const sub = subBlockFromCode(newRec);
-        // preserve remaining days if the previous subscription was still active
-        const oldEnd = parseWhen(meta.subEnd);
-        const fakeLifetime = oldEnd != null && (meta.subTier === "lifetime" || (oldEnd - (parseWhen(meta.subStart) ?? now)) > LIFETIME_MIN_MS);
-        if (oldEnd != null && !fakeLifetime && oldEnd > now && sub.subEnd) {
-          const newEnd = new Date(oldEnd + (Number(newRec.days) || 0) * DAY_MS).toISOString();
-          sub.subEnd = newEnd;
-          sub.subStart = meta.subStart || sub.subStart;
-        }
+        // newRec already starts where the old window ended; keep the first start date
+        if (oldEnd != null) sub.subStart = meta.subStart || sub.subStart;
         await sb.auth.admin.updateUserById(identity.id, { user_metadata: { ...meta, ...sub } });
       }
 
@@ -1019,34 +1082,20 @@ async function handler(req: Request): Promise<Response> {
       failOtpEmail(email);
       // cleanup expired OTP codes (>24h) on each send
       await sb.from("otp_codes").delete().lt("expires_at", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
-      const code = otpDigits();
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-      const { error: insertErr } = await sb.from("otp_codes").insert({ email, code, expires_at: expiresAt });
-      if (insertErr) return json({ error: "INTERNAL_ERROR", message: insertErr.message }, 500, origin);
-      const smtpUser = "digitalpulse.ps@gmail.com";
-      const smtpPass = Deno.env.get("SMTP_PASS") || Deno.env.get("smtp_pass") || "";
       // Never report "sent" when nothing went out — the user would wait for
       // an email that can never arrive.
+      const smtpPass = smtpPassword();
       if (!smtpPass) {
         console.error("[send-otp] SMTP_PASS is not set — cannot send email");
         return json({ error: "EMAIL_NOT_CONFIGURED", message: "Email service is not configured" }, 503, origin);
       }
-      {
-        try {
-          const nodemailer = await import("npm:nodemailer@6.10.0");
-          const transport = nodemailer.default.createTransport({
-            host: "smtp.gmail.com", port: 465, secure: true,
-            auth: { user: smtpUser, pass: smtpPass },
-          });
-          await transport.sendMail({
-            from: smtpUser, to: email,
-            subject: "رمز التحقق / Your verification code — Digital Pulse",
-            html: `<div style="background:#0a0a0a;padding:36px 12px;text-align:center;"><div style="max-width:480px;margin:0 auto;background:#000;border:1px solid #444933;border-radius:14px;padding:34px 24px;"><p style="color:#C3F400;font-family:Arial,sans-serif;font-size:22px;font-weight:bold;margin:12px 0;">DIGITAL PULSE</p><h2 style="color:#fff;font-size:19px;margin:12px 0;" dir="rtl">رمز التحقق / Verification Code</h2><p style="color:#c4c9ac;font-size:14px;margin:8px 0;" dir="rtl">أدخل هذا الرمز في الموقع للتحقق من بريدك</p><p style="color:#CCFF00;font-size:36px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${code}</p><p style="color:#5a5e4a;font-size:12px;margin:0;" dir="rtl">إذا لم تطلب هذا الرمز، تجاهل هذا البريد.</p></div></div>`,
-          });
-        } catch (e) {
-          console.error("[send-otp] email failed:", e);
-          return json({ error: "EMAIL_FAILED", message: "Could not send the email — try again" }, 502, origin);
-        }
+      const code = await issueOtp(email);
+      try {
+        await sendCodeMail(smtpPass, email, "رمز التحقق / Your verification code — Digital Pulse",
+          "DIGITAL PULSE", "رمز التحقق / Verification Code", "أدخل هذا الرمز في الموقع للتحقق من بريدك", code);
+      } catch (e) {
+        console.error("[send-otp] email failed:", e);
+        return json({ error: "EMAIL_FAILED", message: "Could not send the email — try again" }, 502, origin);
       }
       return json({ ok: true }, 200, origin);
     }
@@ -1055,28 +1104,26 @@ async function handler(req: Request): Promise<Response> {
     if (req.method === "POST" && path === "/api/auth/reset-password-otp") {
       const ip = clientIp(req);
       if (tooManyOtpVerify(ip)) return json({ error: "RATE_LIMITED", message: "Too many attempts — try again later" }, 429, origin);
-      failOtpVerify(ip);
       const email = String(body?.email || "").trim().toLowerCase();
+      if (email && tooManyOtpEmailVerify(email)) return json({ error: "RATE_LIMITED", message: "Too many attempts for this email — try again later" }, 429, origin);
+      failOtpVerify(ip);
+      if (email) failOtpEmailVerify(email);
       const code = String(body?.code || "").trim();
       if (!/^\d{6}$/.test(code)) return json({ error: "BAD_REQUEST", message: "Code must be exactly 6 digits" }, 400, origin);
       const newPw = String(body?.newPassword || "");
-      if (!email || !code || newPw.length < 8) return json({ error: "BAD_REQUEST", message: "email, code, and newPassword(8+) required" }, 400, origin);
-      // verify OTP
-      const { data: otpRow } = await sb.from("otp_codes").select("*")
-        .eq("email", email).eq("code", code).eq("used", false)
-        .gt("expires_at", new Date().toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
-      if (!otpRow) return json({ error: "INVALID_CODE", message: "Invalid or expired code" }, 400, origin);
-      const { data: updated, error: updateErr } = await sb.from("otp_codes").update({ used: true })
-        .eq("id", otpRow.id).eq("used", false).select("id");
-      if (updateErr || !updated || updated.length === 0) {
-        return json({ error: "INVALID_CODE", message: "Code already used" }, 400, origin);
+      if (!email || !passwordFits(newPw)) return json({ error: "WEAK_PASSWORD", message: "Password must be 8 to 72 characters" }, 400, origin);
+      if (!(await consumeOtp(email, code))) return json({ error: "INVALID_CODE", message: "Invalid or expired code" }, 400, origin);
+      // One email can hold both an email login (Supabase Auth) and activation
+      // codes with their own password. Reset every credential it owns; the old
+      // route changed only the code password, so email login kept the old one.
+      const user = await userByEmail(email);
+      const owned = await codesOfEmail(email, user);
+      if (!user && !owned.length) return json({ error: "NOT_FOUND", message: "No account for this email" }, 404, origin);
+      if (user) must(await sb.auth.admin.updateUserById(user.id, { password: newPw, email_confirm: true }));
+      if (owned.length) {
+        const pass_hash = await bcrypt.hash(newPw, BCRYPT_COST);
+        must(await sb.from("codes").update({ pass_hash }).in("code", owned.map((c: any) => c.code)));
       }
-      // find code row by owner
-      const { data: rec } = await sb.from("codes").select("*").eq("owner", email).maybeSingle();
-      if (!rec) return json({ error: "NOT_FOUND", message: "No account for this email" }, 404, origin);
-      const pass_hash = await bcrypt.hash(newPw, BCRYPT_COST);
-      const { error } = await sb.from("codes").update({ pass_hash }).eq("code", rec.code);
-      if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
       return json({ ok: true, message: "Password reset successful" }, 200, origin);
     }
 
@@ -1085,34 +1132,19 @@ async function handler(req: Request): Promise<Response> {
       const ip = clientIp(req);
       if (tooManyAdmin(ip)) return json({ error: "RATE_LIMITED" }, 429, origin);
       failAdminIp(ip);
-      const code = otpDigits();
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-      // Only the newest admin code is ever valid — otherwise repeated requests
-      // would stack up live codes and multiply the odds of a guess.
-      await sb.from("otp_codes").update({ used: true }).eq("email", ADMIN_EMAIL).eq("used", false);
-      await sb.from("otp_codes").insert({ email: ADMIN_EMAIL, code, expires_at: expiresAt });
-      await logAdminAction(ADMIN_EMAIL, "admin_password_reset_requested", "system", null, { method: "otp" }, req);
-      const smtpPass = Deno.env.get("SMTP_PASS") || Deno.env.get("smtp_pass") || "";
+      const smtpPass = smtpPassword();
       if (!smtpPass) {
         console.error("[admin send-reset-otp] SMTP_PASS is not set — cannot send email");
         return json({ error: "EMAIL_NOT_CONFIGURED" }, 503, origin);
       }
-      {
-        try {
-          const nodemailer = await import("npm:nodemailer@6.10.0");
-          const transport = nodemailer.default.createTransport({
-            host: "smtp.gmail.com", port: 465, secure: true,
-            auth: { user: "digitalpulse.ps@gmail.com", pass: smtpPass },
-          });
-          await transport.sendMail({
-            from: "digitalpulse.ps@gmail.com", to: ADMIN_EMAIL,
-            subject: "رمز تغيير كلمة سر الأدمن / Admin password reset code",
-            html: `<div style="background:#0a0a0a;padding:36px 12px;text-align:center;"><div style="max-width:480px;margin:0 auto;background:#000;border:1px solid #444933;border-radius:14px;padding:34px 24px;"><p style="color:#C3F400;font-family:Arial,sans-serif;font-size:22px;font-weight:bold;margin:12px 0;">DIGITAL PULSE — ADMIN</p><h2 style="color:#fff;font-size:19px;margin:12px 0;" dir="rtl">رمز تغيير كلمة السر</h2><p style="color:#CCFF00;font-size:36px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${code}</p><p style="color:#5a5e4a;font-size:12px;margin:0;" dir="rtl">إذا لم تطلب هذا، تجاهل هذا البريد.</p></div></div>`,
-          });
-        } catch (e) {
-          console.error("[admin send-reset-otp] email failed:", e);
-          return json({ error: "EMAIL_FAILED" }, 502, origin);
-        }
+      const code = await issueOtp(ADMIN_EMAIL);
+      await logAdminAction(ADMIN_EMAIL, "admin_password_reset_requested", "system", null, { method: "otp" }, req);
+      try {
+        await sendCodeMail(smtpPass, ADMIN_EMAIL, "رمز تغيير كلمة سر الأدمن / Admin password reset code",
+          "DIGITAL PULSE — ADMIN", "رمز تغيير كلمة السر", "", code);
+      } catch (e) {
+        console.error("[admin send-reset-otp] email failed:", e);
+        return json({ error: "EMAIL_FAILED" }, 502, origin);
       }
       return json({ ok: true }, 200, origin);
     }
@@ -1125,19 +1157,11 @@ async function handler(req: Request): Promise<Response> {
       const code = String(body?.code || "").trim();
       if (!/^\d{6}$/.test(code)) return json({ error: "BAD_REQUEST", message: "Code must be exactly 6 digits" }, 400, origin);
       const newPw = String(body?.newPassword || "");
-      if (!code || newPw.length < 8) return json({ error: "BAD_REQUEST" }, 400, origin);
-      const { data: otpRow } = await sb.from("otp_codes").select("*")
-        .eq("email", ADMIN_EMAIL).eq("code", code).eq("used", false)
-        .gt("expires_at", new Date().toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
-      if (!otpRow) return json({ error: "INVALID_CODE" }, 400, origin);
-      const { data: updated, error: updateErr } = await sb.from("otp_codes").update({ used: true })
-        .eq("id", otpRow.id).eq("used", false).select("id");
-      if (updateErr || !updated || updated.length === 0) {
-        return json({ error: "INVALID_CODE", message: "Code already used" }, 400, origin);
-      }
+      if (!passwordFits(newPw)) return json({ error: "WEAK_PASSWORD" }, 400, origin);
+      if (!(await consumeOtp(ADMIN_EMAIL, code))) return json({ error: "INVALID_CODE" }, 400, origin);
       // v1.4.11 (security): hash the password with bcrypt before storing.
       const hashedPw = await bcrypt.hash(newPw, BCRYPT_COST);
-      await sb.from("admin_settings").upsert({ key: "admin_password", value: hashedPw, updated_at: new Date().toISOString() }, { onConflict: "key" });
+      must(await sb.from("admin_settings").upsert({ key: "admin_password", value: hashedPw, updated_at: new Date().toISOString() }, { onConflict: "key" }));
       // audit log
       await logAdminAction(ADMIN_EMAIL, "admin_password_reset", "system", null, { method: "otp" }, req);
       return json({ ok: true, message: "Admin password updated" }, 200, origin);
@@ -1154,39 +1178,47 @@ async function handler(req: Request): Promise<Response> {
       const code = String(body?.code || "").trim();
       if (!/^\d{6}$/.test(code)) return json({ error: "BAD_REQUEST", message: "Code must be exactly 6 digits" }, 400, origin);
       if (!email || !code) return json({ error: "BAD_REQUEST" }, 400, origin);
-      // Atomic verify: UPDATE ... WHERE used=false returns 0 rows if already consumed.
-      const { data: otpRow } = await sb.from("otp_codes").select("*")
-        .eq("email", email).eq("code", code).eq("used", false)
-        .gt("expires_at", new Date().toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
-      if (!otpRow) return json({ error: "INVALID_CODE", message: "Invalid or expired code" }, 400, origin);
-      const { data: updated, error: updateErr } = await sb.from("otp_codes").update({ used: true })
-        .eq("id", otpRow.id).eq("used", false).select("id");
-      if (updateErr || !updated || updated.length === 0) {
-        return json({ error: "INVALID_CODE", message: "Code already used" }, 400, origin);
-      }
-      const { data: existingCode } = await sb.from("codes").select("*").eq("owner", email).maybeSingle();
-      let rec = existingCode;
+      if (!(await consumeOtp(email, code))) return json({ error: "INVALID_CODE", message: "Invalid or expired code" }, 400, origin);
+      const devId = String(body?.deviceId || "").slice(0, 80);
+      const device = { deviceId: devId, name: String(body?.deviceName || "Web App").slice(0, 40), at: Date.now() };
+      const suspendedReply = () => json({ error: "SUSPENDED", message: "This account is suspended — contact support" }, 403, origin);
+      const user = await userByEmail(email);
+      if ((user?.app_metadata as any)?.suspended === true) return suspendedReply();
+      // An owner can hold several codes (trial, then a paid one). Asking for "the"
+      // row failed as soon as there were two, and every sign-in minted a new empty
+      // trial instead of opening the paid gym.
+      let rec = signInCodeOf(await codesOfEmail(email, user));
+      if (rec?.revoked) return json({ error: "REVOKED", message: "This licence was revoked — contact support" }, 403, origin);
+      if (rec?.account_suspended === true) return suspendedReply();
       if (!rec) {
-        const newCode = normCode(randomCode());
-        const insert = {
-          code: newCode, tier: "trial", days: 30, source: "otp",
-          owner: email, note: "OTP signup", data_enabled: true, sync_enabled: true,
-          device_limit: 3,
-        };
-        const { data: newRec, error } = await sb.from("codes").insert(insert).select("*").maybeSingle();
-        if (error) return json({ error: "INTERNAL_ERROR", message: error.message }, 500, origin);
-        rec = newRec;
+        // The trial starts now: without used_at a code never expires.
+        rec = must(await sb.from("codes").insert({
+          code: normCode(randomCode()), tier: "trial", days: 30, source: "trial",
+          used: true, used_at: iso(Date.now()), used_device: devId || null, used_device_name: device.name,
+          owner: email, note: "OTP signup", data_enabled: true, sync_enabled: true, device_limit: 3,
+          devices: devId ? [device] : [],
+        }).select("*").maybeSingle());
+      } else if (devId) {
+        const devices: any[] = Array.isArray(rec.devices) ? rec.devices : [];
+        if (!devices.some((d) => d.deviceId === devId)) {
+          const limit = Number(rec.device_limit) || 3;
+          if (devices.length >= limit) return json({ error: "DEVICE_LIMIT", limit, message: `Device limit reached (${limit}) — contact support` }, 429, origin);
+          must(await sb.from("codes").update({ devices: [...devices, device] }).eq("code", rec.code));
+        }
       }
-      const now = Date.now();
-      const days = Number(rec.days) || 30;
-      const subEnd = rec.tier === "lifetime" || rec.tier === "none" ? null : new Date(now + days * 86400000).toISOString();
-      const user = {
-        id: rec.code, email, name: email.split("@")[0],
-        status: "active", subscription: rec.tier === "lifetime" ? "active" : rec.tier,
-        subStart: new Date(now).toISOString(), subEnd, subTier: rec.tier,
-      };
-      const token = signJwt({ code: rec.code, deviceId: String(body?.deviceId || "") });
-      return json({ ok: true, token, user, record: toClientRecord(rec) }, 200, origin);
+      // The real window, never "now + days": signing in must not restart the clock.
+      const status = accountStatusOf(rec, null);
+      const record = toClientRecord(rec);
+      record.days = remainingDays(rec);
+      return json({
+        ok: true, record, token: signJwt({ code: rec.code, deviceId: devId }),
+        ...(status.subStatus === "expired" ? { expired: true } : {}),
+        user: {
+          id: rec.code, email, name: email.split("@")[0], status: "active",
+          subscription: rec.tier === "lifetime" ? "active" : rec.tier,
+          subStart: status.subStart, subEnd: status.subEnd, subTier: rec.tier,
+        },
+      }, 200, origin);
     }
 
     /* client login */
@@ -1266,11 +1298,7 @@ async function handler(req: Request): Promise<Response> {
       const { data: recs, error } = await sb.from("codes").select("*")
         .in("owner", owners).order("created_at", { ascending: true }).limit(20);
       if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
-      // Recency by whichever timestamp is available — a never-activated
-      // assigned code (used_at null) must not hide behind an older used trial.
-      const recent = recs ? [...recs].sort((a, b) =>
-        (Date.parse(b.used_at || b.created_at) || 0) - (Date.parse(a.used_at || a.created_at) || 0)) : [];
-      const rec = recent[0];
+      const rec = signInCodeOf(recs || []);
       if (!rec) return json({ error: "NO_CODE" }, 404, origin);
       if (rec.revoked) { failIp(ip); return json({ error: "REVOKED" }, 403, origin); }
       // email kill switch + code-account suspension
@@ -1285,7 +1313,7 @@ async function handler(req: Request): Promise<Response> {
       const devices: any[] = Array.isArray(rec.devices) ? rec.devices : [];
       const existing = devices.find((d) => d.deviceId === devId);
       const limit = Number(rec.device_limit) || 3;
-      if (!existing) {
+      if (!existing && devId) {
         if (devices.length >= limit) return json({ error: "DEVICE_LIMIT", limit }, 429, origin);
         devices.push({ deviceId: devId, name: devName, at: Date.now() });
         await sb.from("codes").update({ devices }).eq("code", rec.code);
@@ -1339,7 +1367,7 @@ async function handler(req: Request): Promise<Response> {
       if (!flags.data) return json({ error: "DATA_DISABLED" }, 403, origin);
       if (flags.expired) return json({ error: "EXPIRED" }, 403, origin);
       const deviceId = flags.sync ? "" : (String(p.deviceId || "").slice(0, 80));
-      const { data: g } = await sb.from("gyms").select("*").eq("code", p.code).eq("device_id", deviceId).maybeSingle();
+      const g = must(await sb.from("gyms").select("*").eq("code", p.code).eq("device_id", deviceId).maybeSingle());
       return json(g ? { savedAt: g.saved_at ? new Date(g.saved_at).getTime() : null, data: g.data } : null, 200, origin);
     }
 
@@ -1355,20 +1383,35 @@ async function handler(req: Request): Promise<Response> {
       if (!flags.data) return json({ error: "DATA_DISABLED" }, 403, origin);
       if (flags.expired) return json({ error: "EXPIRED" }, 403, origin);
       const deviceId = flags.sync ? "" : (String(p.deviceId || "").slice(0, 80));
-      const { data: cur } = await sb.from("gyms").select("data").eq("code", p.code).eq("device_id", deviceId).maybeSingle();
-      const merged = mergeGymData(cur?.data || {}, body?.data || {});
-      const { error } = await sb.from("gyms").upsert(
-        { code: p.code, device_id: deviceId, data: merged, saved_at: new Date().toISOString() },
-        { onConflict: "code,device_id" });
-      if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
-      return json({ ok: true, data: merged }, 200, origin);
+      if (!body?.data || typeof body.data !== "object" || Array.isArray(body.data)) return json({ error: "BAD_REQUEST" }, 400, origin);
+      // Compare-and-swap on saved_at: two devices saving together used to read the
+      // same row and the second write dropped the first one's changes. A failed
+      // read throws, because merging into "nothing" would overwrite the gym.
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const cur = must(await sb.from("gyms").select("data,saved_at").eq("code", p.code).eq("device_id", deviceId).maybeSingle());
+        const merged = mergeGymData(cur?.data || {}, body.data);
+        const saved_at = iso(Date.now());
+        if (!cur) {
+          const { error } = await sb.from("gyms").insert({ code: p.code, device_id: deviceId, data: merged, saved_at });
+          if (!error) return json({ ok: true, data: merged }, 200, origin);
+          if (error.code !== "23505") throw error;   // else another device created the row first → merge into it
+          continue;
+        }
+        const q = sb.from("gyms").update({ data: merged, saved_at }).eq("code", p.code).eq("device_id", deviceId);
+        const hit = must(await (cur.saved_at ? q.eq("saved_at", cur.saved_at) : q.is("saved_at", null)).select("code"));
+        if (hit?.length) return json({ ok: true, data: merged }, 200, origin);
+      }
+      return json({ error: "BUSY", message: "Another device is saving — try again" }, 409, origin);
     }
 
     /* admin login */
     if (req.method === "POST" && path === "/api/admin/login") {
       const ip = clientIp(req);
       if (tooManyAdmin(ip)) return json({ error: "RATE_LIMITED", secs: ADMIN_WINDOW_MS / 1000 }, 429, origin);
-      const email = String(body?.email || "").toLowerCase().trim();
+      // 30/minute is the budget for panel requests; password guesses get 8 per 15 min.
+      const loginKey = `admin:${ip}`;
+      if (tooMany(loginKey)) return json({ error: "RATE_LIMITED", secs: LOCK_MS / 1000 }, 429, origin);
+      const email = String(body?.email || "").toLowerCase().trim().slice(0, 120);
       const receivedPassword = String(body?.password || "");
       const emailMatch = safeEqual(email, ADMIN_EMAIL);
       // Admin password: check DB first (updated via OTP reset), then env var fallback.
@@ -1389,6 +1432,7 @@ async function handler(req: Request): Promise<Response> {
         : safeEqual(receivedPassword, effectiveAdminPassword);
       if (!emailMatch || !passwordMatch) {
         failAdminIp(ip);
+        failIp(loginKey);
         await logAdminAction(email, "login_failed", "system", null, { 
           reason: "invalid_credentials", 
           email_match: emailMatch,
@@ -1413,8 +1457,9 @@ async function handler(req: Request): Promise<Response> {
          by this feature. With 2FA enabled: a missing code is TOTP_REQUIRED,
          a wrong one is TOTP_INVALID (TOTP first, then single-use bcrypt'd
          recovery codes; a matched recovery code is consumed on the spot). */
-      const { data: tfaRow } = await sb.from("admin_2fa")
-        .select("secret, enabled, recovery_codes").eq("admin_email", ADMIN_EMAIL).maybeSingle();
+      // must(): a failed lookup has to stop the login, not skip the second factor.
+      const tfaRow = must(await sb.from("admin_2fa")
+        .select("secret, enabled, recovery_codes").eq("admin_email", ADMIN_EMAIL).maybeSingle());
       if (tfaRow?.enabled === true && tfaRow.secret) {
         const provided = String(body?.totp || "").trim();
         if (!provided) {
@@ -1431,15 +1476,17 @@ async function handler(req: Request): Promise<Response> {
           }
           if (consumedAt < 0) {
             failAdminIp(ip);
+            failIp(loginKey);
             await logAdminAction(email, "login_failed", "system", null, { reason: "totp_invalid" }, req);
             return json({ error: "TOTP_INVALID" }, 401, origin);
           }
           const remaining = codes.filter((_, i) => i !== consumedAt);
-          await sb.from("admin_2fa").update({ recovery_codes: remaining }).eq("admin_email", ADMIN_EMAIL);
+          must(await sb.from("admin_2fa").update({ recovery_codes: remaining }).eq("admin_email", ADMIN_EMAIL));
           await logAdminAction(ADMIN_EMAIL, "login_2fa_recovery_used", "system", null, { remaining_codes: remaining.length }, req);
         }
       }
       clearAdminIp(ip);
+      clearIp(loginKey);
       await logAdminAction(ADMIN_EMAIL, "login_success", "system", null, {}, req);
       return json({ ok: true, token: await signJwt({ admin: true }, true) }, 200, origin);
     }
@@ -1539,7 +1586,7 @@ async function handler(req: Request): Promise<Response> {
         // the record, but restore targets living codes only.
         const { data: liveCode } = await sb.from("codes").select("code").eq("code", code).maybeSingle();
         if (!liveCode) return json({ error: "NOT_FOUND", message: "Code does not exist — restore refused (orphan protection)" }, 404, origin);
-        const { data: cur } = await sb.from("gyms").select("data").eq("code", code).eq("device_id", "").maybeSingle();
+        const cur = must(await sb.from("gyms").select("data").eq("code", code).eq("device_id", "").maybeSingle());
         const { error } = await sb.from("gyms").upsert(
           { code, device_id: "", data, saved_at: new Date().toISOString() },
           { onConflict: "code,device_id" });
@@ -2030,7 +2077,7 @@ async function handler(req: Request): Promise<Response> {
           accountStatus: status,
         };
       });
-      return json({ data: mapped, nextCursor, hasMore, totalCount: mapped.length }, 200, origin);
+      return json({ data: mapped, nextCursor, hasMore, totalCount: batch.length }, 200, origin);
     }
 
     /* admin: single-user detail — user + owned codes + composer status (contract §3.3) */
@@ -2043,8 +2090,8 @@ async function handler(req: Request): Promise<Response> {
       if (!u) return json({ error: "NOT_FOUND" }, 404, origin);
       const meta = u.user_metadata || {};
       const ts = (v: any): number | null => (v == null ? null : (Number(v) ? Number(v) : Date.parse(String(v)) || null));
-      const { data: codes } = await sb.from("codes").select("*").or(`owner.eq.user:${userId},owner.eq.${String(u.email || "").toLowerCase()}`);
-      const primary = pickPrimaryCode(codes || []);
+      const codes = await ownedCodesFor(u);
+      const primary = pickPrimaryCode(codes);
       const status = accountStatusOf(primary, meta, { appSuspended: !!u.app_metadata?.suspended });
       return json({
         id: u.id, email: u.email, full_name: meta.full_name || u.email || "",
@@ -2052,7 +2099,7 @@ async function handler(req: Request): Promise<Response> {
         status: u.app_metadata?.suspended ? "suspended" : "active", role: u.role,
         subscription: meta.subscription || "none", subTier: meta.subTier || null,
         subStart: ts(meta.subStart), subEnd: ts(meta.subEnd), days: Number(meta.days) || null,
-        accountStatus: status, codes: (codes || []).map(toRecord),
+        accountStatus: status, codes: codes.map(toRecord),
       }, 200, origin);
     }
 
@@ -2064,13 +2111,7 @@ async function handler(req: Request): Promise<Response> {
       if (!authAdmin(req)) return json({ error: "FORBIDDEN" }, 403, origin);
       const email = String(body?.email || "").trim().toLowerCase();
       if (!email) return json({ error: "MISSING_FIELDS" }, 400, origin);
-      let target: any = null;
-      for (let page = 1; page <= 25 && !target; page++) {
-        const { data } = await sb.auth.admin.listUsers({ page, perPage: 200 });
-        const batch = data?.users || [];
-        target = batch.find((u: any) => String(u.email || "").toLowerCase() === email) || null;
-        if (batch.length < 200) break;
-      }
+      const target = await userByEmail(email);
       if (!target) return json({ error: "NOT_FOUND" }, 404, origin);
       const { error } = await sb.auth.admin.updateUserById(target.id, { email_confirm: true });
       if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
@@ -2086,6 +2127,7 @@ async function handler(req: Request): Promise<Response> {
       const { data: newUser, error } = await sb.auth.admin.createUser({
         email,
         password,
+        email_confirm: true,   // the admin vouches for it; otherwise the account cannot sign in
         user_metadata: {
           full_name: String(full_name || "").slice(0, 100),
           subscription: sm.subscription,
@@ -2398,6 +2440,10 @@ async function handler(req: Request): Promise<Response> {
       const ip = clientIp(req);
       if (tooManyAdmin(ip)) return json({ error: "RATE_LIMITED", secs: ADMIN_WINDOW_MS / 1000 }, 429, origin);
       failAdminIp(ip);
+      // A stolen panel session must not be able to switch 2FA off by "setting it
+      // up again": disabling goes through /disable, which asks for a code.
+      const live = must(await sb.from("admin_2fa").select("enabled").eq("admin_email", ADMIN_EMAIL).maybeSingle());
+      if (live?.enabled === true) return json({ error: "ALREADY_ENABLED" }, 409, origin);
       // Fresh 160-bit secret; overwrites any prior secret, resets recovery
       // codes, and flips back to disabled — /enable must re-verify a live
       // code before the gate arms again.
@@ -2467,10 +2513,13 @@ async function handler(req: Request): Promise<Response> {
 
     /* contact form */
     if (req.method === "POST" && path === "/api/contact") {
+      const ip = clientIp(req);
+      if (contactLimiter.blocked(ip)) return json({ error: "RATE_LIMITED" }, 429, origin);
       const { name, email, subject, message } = body || {};
       if (!name || !email || !subject || !message) {
         return json({ error: "BAD_REQUEST" }, 400, origin);
       }
+      contactLimiter.hit(ip);
       const cleanName = String(name).slice(0, 120);
       const cleanEmail = String(email).slice(0, 255).toLowerCase();
       const cleanSubject = String(subject).slice(0, 60);

@@ -75,7 +75,6 @@ test("admin-panel.js: loadUsers supports cursor-based pagination and infinite sc
   assert.match(adminPanelJs, /usersCursor/);
   assert.match(adminPanelJs, /usersHasMore/);
   assert.match(adminPanelJs, /loadUsers\(true\)/);
-  assert.match(adminPanelJs, /appendUsersToTable/);
   assert.match(adminPanelJs, /window\.addEventListener\('scroll'/);
 });
 
@@ -126,20 +125,18 @@ test("build-apk.yml: release APK runs only on version tags, builds Release APK, 
   assert.doesNotMatch(ciYml, /assembleRelease/);
 });
 
-test("version consistency: package.json, config.js, build.gradle, build.js and sw.js all show 1.4.18", () => {
+test("version consistency: package.json, config.js, build.gradle and sw.js all show 1.4.18", () => {
   const pkg = read("package.json");
   const config = read("js/config.js");
   const gradle = read("android/app/build.gradle");
-  const build = read("scripts/build.js");
   const sw = read("sw.js");
   assert.match(pkg, /"version": "1.4.18"/);
   assert.match(config, /appVersion: "1.4.18"/);
-  assert.match(build, /appVersion: "1.4.18"/);
   assert.match(gradle, /versionName "1.4.18"/);
   assert.match(gradle, /versionCode 30/);
   // Cache name must move with the release or the service worker keeps serving
   // the previous (possibly broken) js/app.js forever.
-  assert.match(sw, /dp-cache-v33/);
+  assert.match(sw, /dp-cache-v34/);
 });
 
 test("index.html: APK download button uses correct GitHub releases download URL", () => {

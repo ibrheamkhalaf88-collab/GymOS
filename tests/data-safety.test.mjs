@@ -1,0 +1,219 @@
+// Behavioural tests for the paths that used to lose or mix gym data:
+// activation identity, code sessions, sync races and backup restore.
+import { test, before, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+
+let store, db, link, access, session;
+let requests, handler;
+const DAY = 86400000;
+
+before(async () => {
+  const dom = new JSDOM(`<!doctype html><html><body></body></html>`, {
+    url: "https://app.test/app.html", pretendToBeVisual: true,
+  });
+  for (const k of ["window", "document", "screen", "localStorage", "sessionStorage", "HTMLElement", "CustomEvent", "navigator", "location"]) {
+    Object.defineProperty(globalThis, k, { value: k === "window" ? dom.window : dom.window[k], configurable: true, writable: true });
+  }
+  globalThis.setInterval = () => 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    const req = { path: new URL(String(url)).pathname.replace(/^\/gymos-api/, ""), method: opts.method || "GET",
+      auth: (opts.headers || {}).Authorization || "", body: opts.body ? JSON.parse(opts.body) : null };
+    requests.push(req);
+    const { status = 200, body } = await handler(req);
+    return { ok: status < 400, status, json: async () => body };
+  };
+  db = await import("../js/db.js");
+  store = (await import("../js/store.js")).store;
+  link = await import("../js/cloud-link.js");
+  access = await import("../js/access.js");
+  session = await import("../js/session.js");
+});
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  requests = [];
+  handler = () => { throw new Error("unexpected request"); };
+  access.invalidate();
+});
+
+const record = (code, extra = {}) => ({ code, tier: "standard", owner: "", days: 30, expiresAt: Date.now() + 30 * DAY, ...extra });
+const names = () => store.all("members").map((m) => m.name).sort();
+
+// ---------- Activation ----------
+test("activation without any identity asks for a login and sends nothing", async () => {
+  const res = await db.codesDb.activate("ABC-234");
+  assert.equal(res.ok, false);
+  assert.equal(res.error, "LOGIN_REQUIRED");
+  assert.equal(requests.length, 0, "a certain 401 would count toward the IP lockout");
+});
+
+test("activation sends the device's identity and a real device id", async () => {
+  localStorage.setItem("dp_jwt", "code-token");
+  handler = () => ({ body: { ok: true, record: record("NEW234"), token: "t2" } });
+  const res = await db.codesDb.activate("NEW-234");
+  assert.equal(res.ok, true);
+  const req = requests.find((r) => r.path === "/api/auth/activate");
+  assert.equal(req.auth, "Bearer code-token");
+  assert.ok(req.body.deviceId, "the server rejects an empty deviceId");
+});
+
+test("activation errors reach the screen under the names it knows", async () => {
+  localStorage.setItem("dp_jwt", "code-token");
+  for (const [server, shown] of [["CODE_NOT_FOUND", "NOT_FOUND"], ["CODE_ALREADY_USED", "ALREADY_USED"],
+    ["CODE_REVOKED", "REVOKED"], ["SUSPENDED", "SUSPENDED"], ["DEVICE_LIMIT", "DEVICE_LIMIT"]]) {
+    handler = () => ({ status: 403, body: { error: server } });
+    assert.equal((await db.codesDb.activate("NEW-234")).error, shown);
+  }
+});
+
+// ---------- One namespace per gym ----------
+test("two gyms logging in by code on one device never see each other's members", () => {
+  link.installCodeLicence(record("AAA222"), { login: true });
+  store.insert("members", { name: "Gym A member" });
+  localStorage.removeItem("dp_current_user"); localStorage.removeItem("dp_license"); // logout
+
+  link.installCodeLicence(record("BBB333"), { login: true });
+  assert.deepEqual(names(), []);
+  assert.equal(store.getAuditLog().length, 0, "the activity log is per gym too");
+
+  link.installCodeLicence(record("AAA222"), { login: true });
+  assert.deepEqual(names(), ["Gym A member"], "gym A's rows are still there");
+});
+
+test("rows saved by an old session-less code login go to that code, not to the next gym", () => {
+  localStorage.setItem("dp_license", JSON.stringify(record("AAA222")));
+  localStorage.setItem("dp_members", JSON.stringify([{ id: "m1", name: "Old row", updatedAt: 5 }]));
+
+  link.installCodeLicence(record("BBB333"), { login: true });
+  assert.deepEqual(names(), []);
+
+  link.installCodeLicence(record("AAA222"), { login: true });
+  assert.deepEqual(names(), ["Old row"]);
+  assert.ok(localStorage.getItem("dp_members"), "original kept");
+});
+
+test("ensureCodeSession keeps the newest version of a row and never resurrects a deleted one", () => {
+  localStorage.setItem("dp_license", JSON.stringify(record("AAA222")));
+  localStorage.setItem("dp_members", JSON.stringify([
+    { id: "m1", name: "newer", updatedAt: 9 }, { id: "m2", name: "deleted", updatedAt: 3 }]));
+  localStorage.setItem("dp_AAA222_members", JSON.stringify([{ id: "m1", name: "older", updatedAt: 2 }]));
+  localStorage.setItem("dp_AAA222_tombstones", JSON.stringify({ members: { m2: 7 } }));
+  assert.equal(store.ensureCodeSession(), true);
+  assert.deepEqual(names(), ["newer"]);
+  assert.equal(store.ensureCodeSession(), false, "runs once");
+});
+
+test("a local trial never replaces a signed-in account", () => {
+  session.writeSession({ id: "uuid-1", email: "a@b.test" });
+  link.installCodeLicence({ code: "TRI-XYZ", tier: "trial", days: 30, data_enabled: false });
+  assert.equal(session.readSession().id, "uuid-1");
+});
+
+test("a paid code takes over the device trial together with its rows", () => {
+  link.installCodeLicence({ code: "TRI-XYZ", tier: "trial", days: 30, data_enabled: false });
+  store.insert("members", { name: "Trial member" });
+  link.installCodeLicence(record("PAY234"));
+  assert.equal(session.readSession().id, "PAY234");
+  assert.deepEqual(names(), ["Trial member"]);
+});
+
+test("renewing with a new code keeps the same rows on screen and keeps syncing", async () => {
+  const { cloudAllowed } = await import("../js/store.js");
+  link.installCodeLicence(record("OLD234"), { login: true });
+  store.insert("members", { name: "Kept" });
+  link.installCodeLicence(record("NEW234", { owner: "user:OLD234" }));
+  assert.deepEqual(names(), ["Kept"]);
+  assert.equal(cloudAllowed(JSON.parse(localStorage.getItem("dp_license"))), true);
+});
+
+test("ISO subscription dates survive the session writer", () => {
+  const s = session.writeSession({ id: "u", subEnd: "2030-01-01T00:00:00.000Z" });
+  assert.equal(s.subEnd, Date.parse("2030-01-01T00:00:00.000Z"));
+});
+
+// ---------- Sync ----------
+test("an edit made while the cloud is downloading is kept and pushed", async () => {
+  link.installCodeLicence(record("AAA222"), { login: true });
+  localStorage.setItem("dp_jwt", "t");
+  store.insert("members", { id: "m1", name: "before", photo: "data:img" });
+  let pushed;
+  handler = (req) => {
+    if (req.method === "GET") {
+      store.update("members", "m1", { name: "edited during sync" });
+      store.insert("members", { id: "m2", name: "added during sync" });
+      return { body: { data: { members: [{ id: "m1", name: "cloud", updatedAt: 1 }], _tombstones: {} } } };
+    }
+    pushed = req.body;
+    return { body: { ok: true } };
+  };
+  await store.syncNow();
+  assert.deepEqual(names(), ["added during sync", "edited during sync"]);
+  assert.equal(store.get("members", "m1").photo, "data:img", "local photo survives");
+  assert.match(JSON.stringify(pushed), /edited during sync/);
+  assert.match(JSON.stringify(pushed), /added during sync/);
+  assert.doesNotMatch(JSON.stringify(pushed), /data:img/);
+});
+
+test("an edit made while pushing stays marked as unsynced", async () => {
+  link.installCodeLicence(record("AAA222"), { login: true });
+  localStorage.setItem("dp_jwt", "t");
+  handler = (req) => {
+    if (req.method === "GET") return { body: { data: null } };
+    store.insert("members", { name: "late" });
+    return { body: { ok: true } };
+  };
+  await store.syncNow();
+  assert.equal(localStorage.getItem("dp_pending_sync"), "1");
+});
+
+test("a reply that arrives after switching gyms is not written into the new gym", async () => {
+  link.installCodeLicence(record("AAA222"), { login: true });
+  localStorage.setItem("dp_jwt", "t");
+  handler = () => {
+    link.installCodeLicence(record("BBB333"), { login: true });
+    return { body: { data: { members: [{ id: "a", name: "Gym A", updatedAt: 1 }] } } };
+  };
+  await store.syncNow();
+  assert.deepEqual(names(), []);
+  assert.equal(requests.filter((r) => r.method !== "GET").length, 0);
+});
+
+// ---------- Restore ----------
+test("a restored backup survives the next sync even for rows that were deleted", async () => {
+  link.installCodeLicence(record("AAA222"), { login: true });
+  localStorage.setItem("dp_jwt", "t");
+  store.insert("members", { name: "Restored" });
+  const backup = JSON.parse(JSON.stringify(store.exportAll()));
+  store.remove("members", store.all("members")[0].id);
+  assert.equal(store.importAll(backup), true);
+
+  const cloudTomb = JSON.parse(localStorage.getItem("dp_AAA222_tombstones"));
+  handler = (req) => (req.method === "GET" ? { body: { data: { members: [], _tombstones: cloudTomb } } } : { body: { ok: true } });
+  await store.syncNow();
+  assert.deepEqual(names(), ["Restored"]);
+});
+
+test("a file that is not a backup is refused before anything is written", () => {
+  link.installCodeLicence(record("AAA222"), { login: true });
+  store.insert("members", { name: "Mine" });
+  for (const bad of [null, {}, { data: "x" }, { data: { other: [] } }]) assert.throws(() => store.importAll(bad));
+  assert.deepEqual(names(), ["Mine"]);
+});
+
+// ---------- Code password ----------
+test("a temporary password without digits reaches the server", async () => {
+  handler = () => ({ body: { ok: true, record: record("ABC234"), token: "t" } });
+  assert.equal((await db.codesDb.verifyClientLogin("ABC-234", "ABCDEFGHJKLM")).ok, true);
+  assert.equal(requests.length, 1);
+});
+
+// ---------- Frozen memberships ----------
+test("a frozen member keeps its days after the old end date passes", async () => {
+  const { memberStatus, paidUntil } = await import("../js/store.js");
+  const m = { status: "frozen", expiresAt: Date.now() - 10 * DAY, remainingDays: 12 };
+  assert.equal(memberStatus(m), "frozen", "not expired — otherwise Resume disappears");
+  assert.ok(Math.abs(paidUntil(m) - (Date.now() + 12 * DAY)) < 1000);
+  assert.equal(memberStatus({ ...m, status: "active" }), "expired");
+});

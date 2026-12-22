@@ -407,7 +407,6 @@
         if (!res.ok || !data.token) throw new Error(data.error || 'HTTP ' + res.status);
 
         sessionStorage.setItem('dp_admin_token', data.token);
-        sessionStorage.setItem('dp_demo_admin', '0');
         setMsg('✓ Admin authenticated — redirecting... / تم تسجيل دخول المدير', '#CCFF00');
         setLoading(false);
         setTimeout(() => { window.location.href = 'admin.html'; }, 800);
