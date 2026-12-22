@@ -1,6 +1,6 @@
 {
     "name": "gymos",
-    "version": "1.4.18",
+    "version": "1.5.0",
     "type": "module",
     "description": "Digital Pulse",
     "main": "index.html",
