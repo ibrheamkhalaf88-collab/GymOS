@@ -23,7 +23,7 @@ function builder(name) {
     const hit = rows().filter((r) => q.filters.every((f) => f(r)));
     let out = hit;
     if (q.op === "insert" || q.op === "upsert") {
-      const keys = q.op === "upsert" ? q.conflict.split(",") : { gyms: ["code", "device_id"], codes: ["code"] }[name];
+      const keys = q.op === "upsert" ? q.conflict.split(",") : { gyms: ["code", "device_id"], codes: ["code"], admin_settings: ["key"] }[name];
       const same = keys && rows().find((r) => keys.every((k) => r[k] === q.patch[k]));
       if (same && q.op === "insert") return { data: null, error: { code: "23505", message: "duplicate" } };
       if (same) out = [Object.assign(same, structuredClone(q.patch))];
@@ -61,9 +61,10 @@ const auth = {
   admin: {
     listUsers: async ({ page }) => ({ data: { users: page === 1 ? db.users : [] }, error: null }),
     getUserById: async (id) => ({ data: { user: db.users.find((u) => u.id === id) || null }, error: null }),
-    createUser: async (a) => { const u = { id: `u${db.users.length + 1}`, app_metadata: {}, user_metadata: {}, created_at: "2026-01-01T00:00:00Z", ...a }; db.users.push(u); return { data: { user: u }, error: null }; },
+    createUser: async (a) => { const u = { id: `u${db.users.length + 1}`, app_metadata: {}, user_metadata: {}, created_at: new Date().toISOString(), ...a }; db.users.push(u); return { data: { user: u }, error: null }; },
     generateLink: async (a) => ({ data: { properties: { hashed_token: `hash-${a.type}-${a.email}` } }, error: null }),
     updateUserById: async (id, a) => { Object.assign(db.users.find((u) => u.id === id), a); return { data: {}, error: null }; },
+    deleteUser: async (id) => { db.users = db.users.filter((u) => u.id !== id); return { data: {}, error: null }; },
   },
 };
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -124,7 +125,83 @@ test("OTP sign-in opens the newest licence, does not mint a trial and does not r
   assert.deepEqual(row("PAID01").devices.map((d) => d.deviceId), ["d1"]);
 });
 
-test("signing up opens nothing; the plan the admin sets opens the gym with sync", async () => {
+const signInAs = async (email) => call("POST", "/api/auth/verify-otp", { email, name: "New", code: await otpFor(email), deviceId: "d1" });
+const left = (r) => Math.round((r.body.record.expiresAt - Date.now()) / DAY);
+const googleUser = (o) => user({ email: "g@test.local", app_metadata: { providers: ["google"] }, created_at: new Date().toISOString(), ...o });
+
+test("a new email gets 30 free days once, and the clock never restarts", async () => {
+  let r = await signInAs("first@test.local");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.user.subscription, "trial");
+  assert.equal(left(r), 30);
+  assert.equal(db.users[0].user_metadata.subTier, "trial");
+  assert.equal((await call("GET", "/api/gym", null, r.body.token)).status, 200);
+  db.tables.codes[0].used_at = new Date(Date.now() - 31 * DAY).toISOString();
+  r = await signInAs("first@test.local");
+  assert.equal(r.body.expired, true);
+  assert.equal(db.tables.codes.length, 1);
+  assert.equal((await call("GET", "/api/gym", null, r.body.token)).body.error, "EXPIRED");
+});
+
+test("deleting the account and its code, or another spelling of the inbox, earns no second month", async () => {
+  await signInAs("some.one@gmail.com");
+  const code = db.tables.codes[0].code;
+  assert.equal((await call("DELETE", `/api/users/${db.users[0].id}?confirm=DELETE-${db.users[0].id}`, null, adminTok)).status, 200);
+  db.tables.codes = db.tables.codes.filter((c) => c.code !== code);
+  for (const e of ["some.one@gmail.com", "someone+2@gmail.com", "Someone@googlemail.com"]) {
+    assert.equal((await signInAs(e.toLowerCase())).body.error, "PENDING_ACTIVATION", e);
+  }
+  assert.equal(db.tables.codes.length, 0);
+});
+
+test("an account the admin closed, or one from before the offer, cannot open itself", async () => {
+  const mine = () => call("POST", "/api/auth/mine", { deviceId: "d1" }, "sb-u1");
+  const act = (b) => call("POST", "/api/admin/users/u1/actions", b, adminTok);
+  db.users = [googleUser({ created_at: "2026-12-21T23:00:00Z" })];
+  assert.equal((await mine()).body.error, "NO_CODE");
+  assert.equal((await signInAs("g@test.local")).body.error, "PENDING_ACTIVATION");
+  db.users = [googleUser()];
+  await act({ op: "terminate" });
+  assert.equal((await mine()).body.error, "NO_CODE");
+  db.tables.admin_settings = [];
+  await act({ op: "suspend" });
+  assert.equal((await mine()).body.error, "SUSPENDED");
+  await act({ op: "reactivate" });
+  assert.equal((await mine()).body.error, "NO_CODE");
+  assert.equal((await call("POST", "/api/users", { email: "made@test.local", password: "longenough1", subscription: { tier: "none" } }, adminTok)).status, 201);
+  assert.equal((await signInAs("made@test.local")).body.error, "PENDING_ACTIVATION");
+  assert.equal(db.tables.codes.length, 0);
+});
+
+test("deleting a customer's code for good does not turn them into a new customer", async () => {
+  db.tables.codes = [codeRow({ code: "PAID01", owner: "was@test.local" })];
+  const ask = await call("DELETE", "/api/codes/PAID01?permanent=true", null, adminTok);
+  assert.equal(ask.body.error, "CONFIRMATION_REQUIRED");
+  assert.equal((await call("DELETE", `/api/codes/PAID01?permanent=true&confirm=${ask.body.confirmToken}`, null, adminTok)).status, 200);
+  assert.equal((await signInAs("was@test.local")).body.error, "PENDING_ACTIVATION");
+});
+
+test("Google sign-up gets the month too, two requests at once open one; an unproven address gets none", async () => {
+  const mine = () => call("POST", "/api/auth/mine", { deviceId: "d1" }, "sb-u1");
+  db.users = [googleUser({ app_metadata: { providers: ["email"] } })];
+  assert.equal((await mine()).body.error, "NO_CODE");
+  db.users = [googleUser()];
+  for (const r of await Promise.all([mine(), mine()])) assert.equal(r.status, 200);
+  assert.equal(db.tables.codes.length, 1);
+  const r = await mine();
+  assert.equal(r.status, 200);
+  assert.equal(left(r), 30);
+});
+
+test("a database error while opening the month does not use it up", async () => {
+  db.fail = { table: "codes", op: "insert" };
+  assert.equal((await signInAs("dberr@test.local")).status, 500);
+  db.fail = null;
+  assert.equal(left(await signInAs("dberr@test.local")), 30);
+});
+
+test("without a free month, the plan the admin sets opens the gym with sync", async () => {
+  db.tables.admin_settings = [{ key: "trial:new@test.local", value: "x" }];
   const signIn = async () => call("POST", "/api/auth/verify-otp", { email: "new@test.local", name: "New", code: await otpFor("new@test.local"), deviceId: "d1" });
   let r = await signIn();
   assert.equal(r.body.error, "PENDING_ACTIVATION");
@@ -178,7 +255,7 @@ test("an email code dies after five wrong guesses from any address, and works on
   for (let i = 0; i < 5; i++) assert.equal((await call("POST", "/api/auth/verify-otp", { email: "a@test.local", code: bad })).status, 400);
   assert.equal((await call("POST", "/api/auth/verify-otp", { email: "a@test.local", code: good })).status, 400);
   const next = await otpFor("b@test.local");
-  assert.equal((await call("POST", "/api/auth/verify-otp", { email: "b@test.local", code: next })).body.error, "PENDING_ACTIVATION");
+  assert.equal((await call("POST", "/api/auth/verify-otp", { email: "b@test.local", code: next })).status, 200);
   assert.equal((await call("POST", "/api/auth/verify-otp", { email: "b@test.local", code: next })).status, 400);
 });
 

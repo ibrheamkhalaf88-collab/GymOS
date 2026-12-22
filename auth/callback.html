@@ -283,7 +283,7 @@
       done = true;
 
       // Via the single session writer (INV5), same shape as every other login.
-      // A new account opens nothing by itself: the admin activates it.
+      // The server decides what opens: a new email gets its free month there.
       store.ensureCodeSession();
       writeSession(accountSession(user));
 

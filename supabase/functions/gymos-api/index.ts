@@ -326,6 +326,56 @@ async function grantCode(email: string, fields: Record<string, any>): Promise<an
   }).select("*").maybeSingle());
 }
 
+/* The free month: 30 days, once per email, for new accounts only. Accounts from
+   before TRIAL_SINCE stay as the admin left them.
+   Who had it is kept in admin_settings (service role only) rather than on the
+   account, so deleting the account or its code does not earn a second month. The
+   key is unique: two requests at the same moment cannot open two. */
+const TRIAL_DAYS = 30;
+const TRIAL_SINCE = Date.parse("2026-12-22T00:00:00Z");
+function trialKey(email: string): string {
+  let [name, domain] = email.toLowerCase().split("@");
+  name = name.split("+")[0];
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") name = name.replace(/\./g, "");
+  return `trial:${name}@${domain}`; // a+1@ and a.b@ are the same inbox
+}
+/* Record that this email gets no (further) free month. True if it was still due. */
+async function spendTrial(email: unknown): Promise<boolean> {
+  const e = String(email || "").trim();
+  if (!e.includes("@")) return false;
+  const { error } = await sb.from("admin_settings").insert({ key: trialKey(e), value: iso(Date.now()) });
+  if (error && error.code !== "23505") throw error;
+  return !error;
+}
+/* Only call this once the visitor has proven the email (email code or Google).
+   Returns the new code, the one a parallel request just opened, or null. */
+async function openTrial(user: any): Promise<any | null> {
+  const email = String(user?.email || "").toLowerCase();
+  if (!email || (user.app_metadata as any)?.suspended === true) return null;
+  if (!(Date.parse(user.created_at) >= TRIAL_SINCE)) return null;
+  if (!(await spendTrial(email))) {
+    // Spent seconds ago = the app's other request is opening it right now: wait
+    // for that code instead of telling a new customer they are locked out.
+    const spent = must(await sb.from("admin_settings").select("value").eq("key", trialKey(email)).maybeSingle());
+    const fresh = Date.now() - Date.parse(spent?.value) < 10_000;
+    for (let i = 0; ; i++) {
+      const rec = signInCodeOf(await ownedCodesFor(user));
+      if (rec || !fresh || i === 4) return rec;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  let rec: any;
+  try {
+    rec = await grantCode(email, { tier: "trial", days: TRIAL_DAYS, source: "trial" });
+  } catch (e) {
+    await sb.from("admin_settings").delete().eq("key", trialKey(email)); // not received: still due
+    throw e;
+  }
+  must(await sb.auth.admin.updateUserById(user.id, { user_metadata: { ...(user.user_metadata || {}), ...subBlockFromCode(rec) } }));
+  return rec;
+}
+
 // For gym data, sync-on codes share one row (device_id ''); sync-off codes
 // keep an isolated per-device row keyed by the real device id.
 // A missing code row now yields revoked=true (JWT must not outlive deletion).
@@ -897,6 +947,7 @@ async function runUserOp(userId, body, req, origin) {
           // allow read-only-ish ops? suspend/terminate/delete are blocked; others allowed but logged
           if (["suspend","terminate","delete"].includes(op)) return json({ error: "FORBIDDEN", message: "Cannot modify the sole admin account" }, 403, origin);
         }
+        await spendTrial(existing.email); // from here on the admin decides
         const codeRows = await ownedCodesFor(existing);
         const primary = pickPrimaryCode(codeRows);
         const saveCode = async (patch: any) => { if (primary) must(await sb.from("codes").update(patch).eq("code", primary.code)); };
@@ -1311,14 +1362,17 @@ async function handler(req: Request): Promise<Response> {
       if (rec?.revoked) return json({ error: "REVOKED", message: "This licence was revoked — contact support" }, 403, origin);
       if (rec?.account_suspended === true) return suspendedReply();
       if (!rec) {
-        // Signing up opens nothing. The account shows up in the admin's user
-        // list, and the plan the admin sets there (trial included) opens it.
         if (!user) {
           user = must(await sb.auth.admin.createUser({
             email, email_confirm: true,
             user_metadata: { full_name: String(body?.name || "").trim().slice(0, 100), subscription: "none" },
           }))?.user;
         }
+        rec = await openTrial(user);
+      }
+      if (!rec) {
+        // No free month left: the account waits in the admin's user list, and
+        // the plan the admin sets there opens it.
         const meta = user?.user_metadata || {};
         // The email is proven, so hand over a real sign-in: "check again" can
         // then open the app as soon as the admin has, with no second code.
@@ -1439,6 +1493,9 @@ async function handler(req: Request): Promise<Response> {
       if ((uFull?.user?.app_metadata as any)?.suspended === true || (rec && !rec.revoked && rec.account_suspended === true)) {
         failIp(ip); return json({ error: "SUSPENDED" }, 403, origin);
       }
+      // Google proves the address. A password sign-up does not (Supabase confirms
+      // it unchecked), so that one gets its month through the email code.
+      if (!rec && ((uFull?.user?.app_metadata as any)?.providers || []).includes("google")) rec = await openTrial(uFull.user);
       if (!rec) return json({ error: "NO_CODE" }, 404, origin);
       if (rec.revoked) { failIp(ip); return json({ error: "REVOKED" }, 403, origin); }
       clearIp(ip);
@@ -2136,6 +2193,10 @@ async function handler(req: Request): Promise<Response> {
           }, 400, origin);
         }
         // Hard delete: removes code AND all associated gym data
+        const gone = must(await sb.from("codes").select("owner").eq("code", code).maybeSingle());
+        let owner = String(gone?.owner || "");
+        if (owner.startsWith("user:")) owner = (await sb.auth.admin.getUserById(owner.slice(5))).data?.user?.email || "";
+        await spendTrial(owner); // a deleted customer does not come back as a new one
         const { error } = await sb.from("codes").delete().eq("code", code);
         if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
         const { error: gErr } = await sb.from("gyms").delete().eq("code", code);
@@ -2305,6 +2366,7 @@ async function handler(req: Request): Promise<Response> {
       const { email, password, full_name, subscription } = body || {};
       if (!email || !password) return json({ error: "MISSING_FIELDS" }, 400, origin);
       const sm = subMeta(subscription?.tier, subscription?.days);
+      await spendTrial(email); // the admin chose what this account gets
       const { data: newUser, error } = await sb.auth.admin.createUser({
         email,
         password,
@@ -2349,6 +2411,7 @@ async function handler(req: Request): Promise<Response> {
       if (op) return await runUserOp(userId, body, req, origin);
 
       if (sub && typeof sub === "object") {
+        await spendTrial(existing.email);
         // Set package + how long the account stays open (from NOW).
         const sm = subMeta(sub.tier, sub.days);
         const meta = { ...(existing.user_metadata || {}) };
@@ -2404,6 +2467,7 @@ async function handler(req: Request): Promise<Response> {
           confirmToken: `DELETE-${userId}`
         }, 400, origin);
       }
+      await spendTrial((await sb.auth.admin.getUserById(userId)).data?.user?.email);
       const { error } = await sb.auth.admin.deleteUser(userId);
       if (error) return json({ error: error.message || "INTERNAL_ERROR" }, 500, origin);
       await logAdminAction(ADMIN_EMAIL, "delete_user", "user", userId, {}, req);
