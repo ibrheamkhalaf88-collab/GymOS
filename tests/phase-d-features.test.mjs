@@ -136,7 +136,7 @@ test("version consistency: package.json, config.js, build.gradle and sw.js all s
   assert.match(gradle, /versionCode 30/);
   // Cache name must move with the release or the service worker keeps serving
   // the previous (possibly broken) js/app.js forever.
-  assert.match(sw, /dp-cache-v34/);
+  assert.match(sw, /dp-cache-v35/);
 });
 
 test("index.html: APK download button uses correct GitHub releases download URL", () => {

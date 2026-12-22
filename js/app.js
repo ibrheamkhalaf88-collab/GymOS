@@ -3371,6 +3371,7 @@ async function codesDbChange(code, cur, next) {
 function renderSyncBadge() {
   const el = document.getElementById("syncStatusText");
   if (!el || !store.syncStatus) return;
+  if (document.getElementById("syncStatusBar")) return; // dashboard: sync-status-ui.js owns it
   const st = store.syncStatus();
   let txt, cls;
   if (st.state === "off") {

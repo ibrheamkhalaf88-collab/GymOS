@@ -18,7 +18,7 @@
   try {
     var native = (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform())
       || window.location.protocol === "app:";
-    if (native) { window.location.replace("login.html"); }
+    if (native) { window.location.replace(localStorage.getItem("dp_current_user") ? "app.html" : "login.html"); }
 
     // Supabase password-recovery links land here with hash params like
     // #access_token=...&refresh_token=...&type=recovery. Forward to the

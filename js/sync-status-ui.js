@@ -26,7 +26,10 @@ function updateSyncStatusUI() {
     off: { icon: "cloud_off", text: "☁️ Cloud Off", detail: "بياناتك محفوظة على هذا الجهاز / Saved on this device", color: "text-muted", iconColor: "text-muted" },
   };
   
-  const s = states[detailed.state] || states.ok;
+  const offline = { icon: "cloud_off", text: "📡 Offline / بلا اتصال", detail: "محفوظ على هذا الجهاز وسيُرفع عند عودة الإنترنت / Saved here, uploads when back online", color: "text-frost", iconColor: "text-frost" };
+  // Without a network neither "synced" nor "failed" is the truth.
+  const s = !navigator.onLine && ["ok", "pending", "syncing", "error"].includes(detailed.state)
+    ? offline : states[detailed.state] || states.ok;
   icon.textContent = s.icon;
   icon.className = `material-symbols-outlined text-2xl ${s.iconColor}`;
   text.textContent = s.text;
@@ -58,6 +61,8 @@ function updateSyncStatusUI() {
 
 // Initialize sync status listener
 window.addEventListener("dp:syncstatus", updateSyncStatusUI);
+window.addEventListener("online", updateSyncStatusUI);
+window.addEventListener("offline", updateSyncStatusUI);
 // Initial update
 setTimeout(updateSyncStatusUI, 100);
 

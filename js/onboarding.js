@@ -151,14 +151,16 @@ function render() {
   );
 }
 
-// A user who already signed in (valid session inside the last 30 days)
-// skips the form and goes straight to the app. Everyone else lands on
+// A signed-in user goes straight to the app, however long ago that was: login
+// needs the network, so an age limit here locked people out of their own data
+// offline. An ended subscription is handled inside the app (read-only + code
+// entry). Everyone else lands on
 // LOGIN (sign in / create account / Google) — they have no activation
 // code, so the activation page is the wrong first stop after onboarding.
 function hasActiveSession() {
   try {
     const u = JSON.parse(localStorage.getItem("dp_current_user") || "null");
-    return !!(u && u.loginAt && Date.now() - u.loginAt < 30 * 24 * 60 * 60 * 1000);
+    return !!(u && u.id);
   } catch { return false; /* malformed session → treat as inactive */ }
 }
 

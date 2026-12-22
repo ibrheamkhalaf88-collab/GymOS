@@ -1,16 +1,14 @@
 // Digital Pulse — minimal service worker
 // Network-first for pages and code; cache-first for other static assets.
-const CACHE = "dp-cache-v34";
+const CACHE = "dp-cache-v35";
 const ASSETS = [
   "index.html", "onboarding.html", "activate.html", "app.html",
   "login.html", "signup.html", "reset-password.html", "auth/callback.html",
-  "privacy-policy.html", "admin.html", "admin-login.html",
+  "privacy-policy.html", "contact.html",
   "css/theme.css",
   // The app's module graph is precached, not just the HTML shell. These are
   // hard `import` dependencies (app.js -> store.js -> access.js), and the
-  // js handler below falls back to serving index.html for a cache miss — so an
-  // uncached module returns HTML where JS is expected and the whole app dies
-  // on a cold offline start. Precache them.
+  // module missing from the cache kills the whole app on a cold offline start.
   "js/app.js", "js/access.js", "js/store.js", "js/db.js", "js/license.js",
   "js/version.js",
   "js/i18n.js", "js/ui.js", "js/validate.js", "js/config.js",
@@ -19,10 +17,9 @@ const ASSETS = [
   // Same failure mode, reached differently: these are pulled in by `import`
   // (app.js -> sync-status-ui.js, login/signup -> native-oauth.js) or by an
   // HTML <script src> (onboarding/admin-panel/contact), and vendor/supabase-js.js
-  // is the UMD bundle every page loads before anything else works. A cache
-  // miss on any of them falls back to index.html and kills that page offline.
+  // is the UMD bundle every page loads before anything else works.
   "js/sync-status-ui.js", "js/native-oauth.js", "js/onboarding.js",
-  "js/admin-panel.js", "js/contact.js",
+  "js/contact.js",
   // login/activate/signup hard-import session.js, and login/app pull in
   // cloud-link.js. Missing these killed login.html offline — and every
   // home-screen launch passes through it (onboarding -> login -> app), so
@@ -39,77 +36,109 @@ const ASSETS = [
   "manifest.webmanifest",
 ];
 
-// A cached shell to serve when the network is gone. Without this,
-// caches.match() can resolve to undefined and respondWith(undefined) throws,
-// which turns a normal offline load into a hard navigation error.
-const SHELL = "index.html";
+// Nice to have offline. Fetched after the app itself, and never allowed to fail
+// the install: one missing picture must not cost the user the offline app.
+const EXTRAS = [
+  "assets/img/intro-start.jpg", "assets/img/intro-assistant.jpg",
+  "assets/img/intro-members.jpg", "assets/img/intro-decisions.jpg",
+  "assets/img/activation-bg.jpg",
+  "admin.html", "admin-login.html", "js/admin-panel.js",
+];
 
-const put = (cache, req, res) => {
-  if (res && res.ok) cache.put(req, res.clone());
-};
+const SHELL = "index.html";
+const FONTS = "dp-fonts-v1"; // Google Fonts; survives app releases
+
+// A phone can be "connected" while nothing answers. Wait this long for the
+// first reply, then open from the cache — and keep using it for a while, so
+// the wait is paid once and not again for every file the page imports.
+const PATIENCE_MS = 3500;
+const SLOW_FOR_MS = 30000;
+let slowUntil = 0;
+
+const fresh = (u) => new Request(u, { cache: "no-cache" }); // never the HTTP cache
 
 self.addEventListener("install", (e) => {
-  // no-cache: revalidate with the server so a deploy can never be
-  // shadowed by HTTP-cached copies of the previous release.
   e.waitUntil(
-    caches
-      .open(CACHE)
-      .then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: "no-cache" }))))
-      .then(() => self.skipWaiting())
+    caches.open(CACHE).then(async (c) => {
+      await c.addAll(ASSETS.map(fresh));
+      await Promise.allSettled(EXTRAS.map((u) => c.add(fresh(u))));
+      await self.skipWaiting();
+    })
   );
 });
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== FONTS).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
 });
 
+// Network first, so an update reaches people at once; the cache when the
+// network is gone or too slow. Resolves to undefined when neither has it.
+async function networkFirst(e) {
+  const cache = await caches.open(CACHE);
+  // ignoreSearch: login.html?reason=… must still find the cached page.
+  const cached = await cache.match(e.request, { ignoreSearch: true });
+  if (cached && Date.now() < slowUntil) return cached;
+
+  const network = fetch(e.request, { cache: "no-cache" }).then((res) => {
+    // Without the query, so links with tokens in them are never stored.
+    const { origin, pathname } = new URL(e.request.url);
+    if (res.ok && !res.redirected) e.waitUntil(cache.put(origin + pathname, res.clone()));
+    return res;
+  });
+  if (!cached) return network.catch(() => undefined);
+
+  let timer;
+  const patience = new Promise((resolve) => {
+    timer = setTimeout(() => { slowUntil = Date.now() + SLOW_FOR_MS; resolve(cached); }, PATIENCE_MS);
+  });
+  try {
+    const res = await Promise.race([network, patience]);
+    return res.status >= 500 ? cached : res; // the host is down, the app is not
+  } catch {
+    return cached;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Google Fonts: kept once downloaded. The stylesheet blocks the page while it
+// loads, so on a dead connection an empty one (system font) beats a black screen.
+async function font(request, isCss) {
+  const cache = await caches.open(FONTS);
+  const hit = await cache.match(request.url);
+  if (hit) return hit;
+  try {
+    const res = await fetch(request.url, { mode: "cors", credentials: "omit", signal: AbortSignal.timeout(PATIENCE_MS) });
+    if (res.ok) await cache.put(request.url, res.clone());
+    return res;
+  } catch {
+    return isCss ? new Response("", { headers: { "Content-Type": "text/css" } }) : Response.error();
+  }
+}
+
 self.addEventListener("fetch", (e) => {
-  const url = new URL(e.request.url);
   if (e.request.method !== "GET") return;
+  const url = new URL(e.request.url);
 
-  // Firebase & Google Fonts: always network
-  if (url.hostname.includes("googleapis.com") || url.hostname.includes("gstatic.com")) return;
-  if (url.origin !== location.origin) return;
-
-  // Pages: network-first so updates land immediately, fall back offline
-  if (url.pathname.endsWith(".html") || url.pathname === "/") {
-    e.respondWith(
-      fetch(e.request, { cache: "no-cache" })
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => put(c, e.request, copy));
-          return res;
-        })
-        // ignoreSearch: login.html?reason=… or app.html?x=… must still hit the
-        // cached page offline instead of dropping to the marketing shell.
-        .catch(() =>
-          caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || caches.match(SHELL))
-        )
-    );
+  if (url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com") {
+    e.respondWith(font(e.request, url.hostname === "fonts.googleapis.com"));
     return;
   }
+  if (url.origin !== location.origin) return; // API, Supabase: always network
 
-  // Code assets (js/css): network-first so deployed fixes reach existing
-  // users too, with cache fallback for offline.
-  if (/\.(js|css)$/.test(url.pathname)) {
-    e.respondWith(
-      fetch(e.request, { cache: "no-cache" })
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => put(c, e.request, copy));
-          return res;
-        })
-        .catch(() => caches.match(e.request).then((hit) => hit || caches.match(SHELL)))
-    );
+  if (e.request.mode === "navigate") {
+    e.respondWith(networkFirst(e).then(async (res) => res || (await caches.match(SHELL)) || Response.error()));
     return;
   }
-
-  // Static assets: cache-first, then network, then the shell.
-  e.respondWith(
-    caches.match(e.request).then((hit) => hit || fetch(e.request).catch(() => caches.match(SHELL)))
-  );
+  if (/\.(js|css|html)$/.test(url.pathname)) {
+    // Never answer a script with a page: a clean failure can be retried.
+    e.respondWith(networkFirst(e).then((res) => res || Response.error()));
+    return;
+  }
+  // Fonts, icons, pictures: cache first
+  e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request)));
 });

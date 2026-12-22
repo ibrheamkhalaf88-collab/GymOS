@@ -5,7 +5,7 @@ import { APP_BASE } from './config.js';
 import { computeAccess, READONLY } from './access.js';
 import { isNativeApp, startNativeGoogleOAuth, armNativeOAuthReturn } from './native-oauth.js';
 import { getDeviceId } from './license.js';
-import { writeSession } from './session.js';
+import { readSession, writeSession } from './session.js';
 import { store } from './store.js';
 
 const $    = (sel, root = document) => root.querySelector(sel);
@@ -94,15 +94,14 @@ async function setLoading(on) {
 }
 
 /* -------- Check if user already has an active session -------- */
-// 30 days, matching the licence/subscription horizon — the previous 24h window
-// made paying users re-login daily for no reason. The app itself re-verifies
-// access via access.js, so a stale-but-valid session is harmless.
-const SESSION_AUTOLOGIN_MS = 30 * 24 * 60 * 60 * 1000;
+// No age limit: signing in needs the network, so expiring the session here
+// locked offline users out of their own data. access.js decides what an
+// account may do once inside.
 function checkExistingSession() {
   // Sent here on purpose to sign in again: bouncing back would loop.
   if (urlParams.has('reason')) return false;
-  const currentUser = JSON.parse(localStorage.getItem('dp_current_user'));
-  if (currentUser && currentUser.loginAt && (Date.now() - currentUser.loginAt < SESSION_AUTOLOGIN_MS)) {
+  const currentUser = readSession();
+  if (currentUser?.id) {
     const subCheck = checkSubscription(currentUser);
     if (subCheck.ok) { window.location.href = 'app.html'; return true; }
     // Session exists but subscription expired — show clear message instead of silent fail
