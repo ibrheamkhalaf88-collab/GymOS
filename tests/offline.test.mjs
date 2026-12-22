@@ -21,14 +21,12 @@ function worker({ files = {}, network }) {
     return {
       match: async (r, o) => m.get(key(r, o))?.clone(),
       put: async (r, res) => { m.set(key(r), res); },
-      add: async (r) => { if (String(r.url).includes("intro-")) throw new Error("missing picture"); m.set(key(r), new Response("x")); },
-      addAll: async (rs) => { rs.forEach((r) => m.set(key(r), new Response("x"))); },
     };
   };
   const handlers = {};
   const now = { t: 0 };
   const ctx = {
-    self: { addEventListener: (k, f) => { handlers[k] = f; }, skipWaiting: async () => {}, clients: { claim: async () => {} } },
+    self: { location: new URL(BASE), addEventListener: (k, f) => { handlers[k] = f; }, skipWaiting: async () => {}, clients: { claim: async () => {} } },
     location: new URL(BASE), URL, Response, AbortSignal, Promise,
     Request: class { constructor(u) { this.url = new URL(u, BASE).href; } },
     Date: { now: () => now.t },
@@ -71,7 +69,7 @@ test("every local file a page needs is precached", () => {
 });
 
 test("install survives a missing picture; activate drops only old app caches", async () => {
-  const w = worker({ network: down });
+  const w = worker({ network: async (u) => new Response("x", { status: u.includes("intro-") ? 404 : 200 }) });
   w.store.set("dp-fonts-v1", new Map());
   await w.run("install");
   await w.run("activate");
@@ -84,6 +82,24 @@ test("offline: pages open with any query, scripts never get HTML back", async ()
   assert.equal(await (await w.get("", "navigate")).text(), "shell");
   assert.equal(await (await w.get("js/app.js")).text(), "app");
   assert.equal((await w.get("js/unknown.js")).type, "error");
+});
+
+test("a host that serves pages without .html still opens offline", async () => {
+  let up = true;
+  const w = worker({ network: async (u) => {
+    if (!up) return down();
+    const res = new Response(u.includes("app") ? "app" : "x");
+    if (u.endsWith(".html")) Object.defineProperty(res, "redirected", { value: true });
+    return res;
+  } });
+  await w.run("install");
+  up = false;
+  for (const u of ["app", "app?x=1", "app.html"]) {
+    const res = await w.get(u, "navigate");
+    assert.equal(await res.text(), "app", u);
+    assert.equal(res.redirected, false, "browsers refuse a redirected answer to a navigation");
+  }
+  await assert.rejects(worker({ network: async () => new Response("", { status: 404 }) }).run("install"), "an incomplete copy is not installed");
 });
 
 test("online: the new version wins and is stored without the query", async () => {

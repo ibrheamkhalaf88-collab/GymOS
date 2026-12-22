@@ -5,7 +5,7 @@ import { APP_BASE } from './config.js';
 import { computeAccess, READONLY } from './access.js';
 import { isNativeApp, startNativeGoogleOAuth, armNativeOAuthReturn } from './native-oauth.js';
 import { getDeviceId } from './license.js';
-import { readSession, writeSession } from './session.js';
+import { accountSession, readSession, writeSession } from './session.js';
 import { store } from './store.js';
 
 const $    = (sel, root = document) => root.querySelector(sel);
@@ -33,8 +33,6 @@ const returnUrl = RETURN_ALLOWED.includes(wantReturn) ? wantReturn : 'app.html';
    untouched — this only renders a notice above the form. */
 const REASON_NOTICES = {
   login_required: { ar: 'سجّل الدخول للمتابعة', en: 'Sign in to continue' },
-  request_code: { ar: 'أدخل الكود بعد تسجيل الدخول', en: 'Enter your code after signing in' },
-  trial: { ar: 'أنشئ حسابك لتفعيل التجربة', en: 'Create your account to start the trial' },
 };
 (function showReasonNotice() {
   const notice = REASON_NOTICES[urlParams.get('reason')];
@@ -107,7 +105,7 @@ function checkExistingSession() {
     // Session exists but subscription expired — show clear message instead of silent fail
     if (subCheck.access && subCheck.access.state === READONLY) {
       // Don't auto-redirect, let user see the login form with a clear message
-      setMsg(subCheck.message || 'Free trial ended — enter activation code / انتهت الفترة المجانية — أدخل كود التفعيل', '#ff3366');
+      setMsg(subCheck.message || 'Subscription ended — contact us / انتهى الاشتراك — تواصل مع الإدارة', '#ff3366');
     }
   }
   return false;
@@ -254,16 +252,9 @@ async function doEmailPasswordLogin(email, password, returnUrl) {
         new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error("User fetch timed out / انتهت مهلة جلب بيانات المستخدم"), { code: "user_fetch_timeout" })), USER_TIMEOUT_MS))
       ]);
       if (!supUser) { credError = true; throw new Error('No user'); }
-      const sub = supUser.user_metadata?.subscription || 'trial';
-      // Never invent a fresh 30 days when metadata lacks subEnd — that let any
-      // email account without subscription data renew its trial on every login.
-      // No expiry on record = not currently covered; the gate explains how to
-      // activate, and a later login with valid metadata restores full access.
-      const subEnd = supUser.user_metadata?.subEnd ? new Date(supUser.user_metadata.subEnd).getTime() : 0;
-      const result = { ok: true, user: { id: supUser.id, email: supUser.email, name: supUser.user_metadata?.name || supUser.email.split('@')[0], status: 'active', subscription: sub, subStart: supUser.user_metadata?.subStart || Date.now(), subEnd: subEnd, subTier: supUser.user_metadata?.subTier || 'trial' } };
       // Adopt the server code bound to this account so this device syncs the
       // same gym data as every other device (was: email logins never synced).
-      storeUserSession(result.user);
+      storeUserSession(accountSession(supUser));
       try { const { linkCloudIdentity } = await import('./cloud-link.js'); await linkCloudIdentity(supabase); } catch {}
       window.location.href = returnUrl;
       return;

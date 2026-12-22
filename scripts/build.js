@@ -16,7 +16,7 @@ const OUTPUT = path.resolve(ROOT, argv.includes("--output") ? argv[argv.indexOf(
 const FILES = [
   "index.html", "onboarding.html", "login.html", "signup.html", "reset-password.html",
   "activate.html", "contact.html", "app.html", "privacy-policy.html", "trainer.html",
-  "admin.html", "admin-login.html", "manifest.webmanifest", "sw.js",
+  "admin.html", "admin-login.html", "manifest.webmanifest", "sw.js", "404.html",
 ];
 const DIRS = ["js", "css", "vendor", "assets", "auth"];
 

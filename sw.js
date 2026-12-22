@@ -1,6 +1,6 @@
 // Digital Pulse — minimal service worker
 // Network-first for pages and code; cache-first for other static assets.
-const CACHE = "dp-cache-v35";
+const CACHE = "dp-cache-v36";
 const ASSETS = [
   "index.html", "onboarding.html", "activate.html", "app.html",
   "login.html", "signup.html", "reset-password.html", "auth/callback.html",
@@ -55,13 +55,30 @@ const PATIENCE_MS = 3500;
 const SLOW_FOR_MS = 30000;
 let slowUntil = 0;
 
+// Some hosts serve app.html at /app and redirect the full name to it. Both
+// addresses share one cache entry, stored without the query so links with
+// tokens in them are never kept.
+function pageKey(address) {
+  const { origin, pathname } = new URL(address, self.location);
+  if (pathname.endsWith("/")) return origin + pathname + "index.html";
+  return origin + pathname + (/\.\w+$/.test(pathname) ? "" : ".html");
+}
+// A browser refuses to open a page from a response marked as redirected.
+const clean = (res) => (res.redirected ? new Response(res.body, { status: res.status, headers: res.headers }) : res);
+async function store(cache, u) {
+  const req = fresh(u);
+  const res = await fetch(req);
+  if (!res.ok) throw new Error(`${u}: ${res.status}`);
+  await cache.put(pageKey(req.url), clean(res));
+}
+
 const fresh = (u) => new Request(u, { cache: "no-cache" }); // never the HTTP cache
 
 self.addEventListener("install", (e) => {
   e.waitUntil(
     caches.open(CACHE).then(async (c) => {
-      await c.addAll(ASSETS.map(fresh));
-      await Promise.allSettled(EXTRAS.map((u) => c.add(fresh(u))));
+      await Promise.all(ASSETS.map((u) => store(c, u)));
+      await Promise.allSettled(EXTRAS.map((u) => store(c, u)));
       await self.skipWaiting();
     })
   );
@@ -79,14 +96,12 @@ self.addEventListener("activate", (e) => {
 // network is gone or too slow. Resolves to undefined when neither has it.
 async function networkFirst(e) {
   const cache = await caches.open(CACHE);
-  // ignoreSearch: login.html?reason=… must still find the cached page.
-  const cached = await cache.match(e.request, { ignoreSearch: true });
+  const key = pageKey(e.request.url);
+  const cached = await cache.match(key);
   if (cached && Date.now() < slowUntil) return cached;
 
   const network = fetch(e.request, { cache: "no-cache" }).then((res) => {
-    // Without the query, so links with tokens in them are never stored.
-    const { origin, pathname } = new URL(e.request.url);
-    if (res.ok && !res.redirected) e.waitUntil(cache.put(origin + pathname, res.clone()));
+    if (res.ok && !res.redirected) e.waitUntil(cache.put(key, res.clone()));
     return res;
   });
   if (!cached) return network.catch(() => undefined);

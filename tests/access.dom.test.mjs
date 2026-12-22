@@ -46,19 +46,17 @@ function fixture(rows) {
 beforeEach(() => { clearAll(); access.hideGate(); access.hideBanner(); access.invalidate(); });
 
 // ---- Rendering -------------------------------------------------------
-test("expired licence renders the 'free trial ended' gate with a code button", () => {
+test("expired licence renders the 'free trial ended' gate with a way to reach the admin", () => {
   access.showGate(access.computeAccess({ lic: { code: "ABC-123", tier: "trial", expiresAt: Date.now() - DAY } }));
   const gate = document.getElementById("dpGate");
   assert.ok(gate, "gate should be in the DOM");
   const html = gate.textContent;
   assert.match(html, /Free trial ended/);
   assert.match(html, /انتهت الفترة المجانية/);
-  // the actual ask: a way to put the activation code in — v1.4.0 (1fca117)
-  // moved it from a page link into the modal’s inline six-digit form.
-  assert.ok(gate.querySelector('form#activationFormInline'),
-    "must offer the activation-code path");
-  assert.ok(gate.querySelectorAll('.digit-input').length >= 6,
-    "six-digit code entry");
+  // the way in is the admin — never a code box
+  assert.match(gate.querySelector("#gateContact").href, /^https:\/\/wa\.me\/\d+\?text=/);
+  assert.ok(gate.querySelector("#gateRecheckBtn"));
+  assert.equal(gate.querySelectorAll("input, form").length, 0);
 });
 
 test("expired gate states what still works and what is paused", () => {
@@ -69,13 +67,13 @@ test("expired gate states what still works and what is paused", () => {
   assert.match(html, /Adding or editing members/);
 });
 
-test("no licence at all renders the activation screen plus a trial route", () => {
+test("no licence at all: contact the admin, no code box and no self-service trial", () => {
   access.showGate(access.computeAccess({}));
   const gate = document.getElementById("dpGate");
-  assert.match(gate.textContent, /Activate your gym/);
-  assert.match(gate.textContent, /فعّل التطبيق/);
-  assert.ok(gate.querySelector('a[href="activate.html#trial"]'), "must offer the free trial");
-  assert.match(gate.querySelector('a[href="activate.html#trial"]').textContent, /30-day free trial/);
+  assert.match(gate.textContent, /الحساب غير مفعّل/);
+  assert.ok(gate.querySelector("#gateContact"));
+  assert.equal(gate.querySelectorAll('input, form, a[href*="activate"]').length, 0);
+  assert.doesNotMatch(gate.textContent, /trial|تجربة/i);
 });
 
 test("an active licence never shows the gate", () => {
@@ -95,7 +93,7 @@ test("read-only shows a persistent strip at the bottom of the app", () => {
   const bar = document.getElementById("dpAccessBar");
   assert.ok(bar, "banner should exist");
   assert.match(bar.textContent, /read only/i);
-  assert.ok(bar.querySelector('a[href="activate.html"]'), "banner offers the code too");
+  assert.ok(bar.querySelector('a[href^="https://wa.me/"]'), "banner reaches the admin too");
   access.hideBanner();
   assert.equal(document.getElementById("dpAccessBar"), null);
 });
@@ -174,7 +172,7 @@ test("reactivating a code lifts the gate without a reload", () => {
   assert.equal(store.insert("members", { name: "Blocked", plan: "pro" }), null);
   assert.ok(document.getElementById("dpGate"));
 
-  // user enters a fresh code on activate.html, which rewrites dp_license
+  // the admin renewed; the re-check rewrites dp_license
   setLicense(Date.now() + 365 * DAY);
   access.invalidate();
   access.hideGate();

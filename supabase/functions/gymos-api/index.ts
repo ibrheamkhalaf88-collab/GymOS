@@ -32,7 +32,7 @@ const GITHUB_PAGES_ORIGIN = "https://ibrheamkhalaf88-collab.github.io";
 const APP_ORIGINS = new Set([
   "https://localhost", "http://localhost",
   "capacitor://localhost", "ionic://localhost",
-  GITHUB_PAGES_ORIGIN,
+  GITHUB_PAGES_ORIGIN, "https://digitalpulsegym.pages.dev",
 ]);
 
 const sb = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE, {
@@ -285,6 +285,47 @@ function currentEndOf(ownedRows: any[], meta: any, now: number): number | null {
   return Math.min(end, now + META_CARRY_MAX_MS);
 }
 
+/* A renewal lands on a new code: carry the shared gym rows and the Drive link over. */
+async function moveGymRows(from: string, to: string): Promise<boolean> {
+  const gymRows = must(await sb.from("gyms").select("*").eq("code", from)) || [];
+  for (const g of gymRows) {
+    must(await sb.from("gyms").upsert({ code: to, device_id: g.device_id, data: g.data, saved_at: g.saved_at }, { onConflict: "code,device_id" }));
+  }
+  const { data: dt } = await sb.from("drive_tokens").select("*").eq("code", from).maybeSingle();
+  if (dt) {
+    const copy = { ...dt, code: to };
+    delete copy.created_at; delete copy.updated_at;
+    await sb.from("drive_tokens").upsert(copy, { onConflict: "code" });
+  }
+  return gymRows.length > 0;
+}
+
+/* The customer never types a code: one the admin assigned to their account
+   starts at their next sign-in, after whatever they had already paid for. */
+async function startAssignedCode(rec: any, owned: any[], device: { deviceId: string; name: string }): Promise<any> {
+  if (rec.used || rec.revoked) return rec;
+  const others = owned.filter((r) => r.code !== rec.code);
+  const startMs = currentEndOf(others, null, Date.now()) ?? Date.now();
+  const old = others.filter((r) => r.used && !r.revoked)
+    .sort((a, b) => (Date.parse(b.used_at) || 0) - (Date.parse(a.used_at) || 0))[0];
+  // Before the claim: if the copy fails, the next sign-in tries again.
+  if (old) await moveGymRows(old.code, rec.code);
+  const claimed = must(await sb.from("codes")
+    .update({ used: true, used_at: iso(startMs), used_device: device.deviceId || null, used_device_name: device.name })
+    .eq("code", rec.code).eq("used", false).select("*"));
+  // Another device of theirs got here first: take its result.
+  return claimed?.[0] || must(await sb.from("codes").select("*").eq("code", rec.code).maybeSingle()) || rec;
+}
+
+/* An account the admin opens gets a code row even if it never had one: cloud
+   sync, expiry and suspension are all keyed by it. */
+async function grantCode(email: string, fields: Record<string, any>): Promise<any> {
+  return must(await sb.from("codes").insert({
+    code: await freshCode(), source: "admin", owner: email.toLowerCase(), used: true, used_at: iso(Date.now()),
+    data_enabled: true, sync_enabled: true, device_limit: 3, devices: [], ...fields,
+  }).select("*").maybeSingle());
+}
+
 // For gym data, sync-on codes share one row (device_id ''); sync-off codes
 // keep an isolated per-device row keyed by the real device id.
 // A missing code row now yields revoked=true (JWT must not outlive deletion).
@@ -323,6 +364,12 @@ const randChars = (n: number) => {
   return out.join("");
 };
 const randomCode = () => randChars(6);
+async function freshCode(): Promise<string> {
+  for (;;) {
+    const code = normCode(randomCode());
+    if (!must(await sb.from("codes").select("code").eq("code", code).maybeSingle())) return code;
+  }
+}
 // 6-digit email OTP. Rejection sampling keeps the draw uniform over 000000–999999.
 const otpDigits = () => {
   const buf = new Uint32Array(1);
@@ -850,6 +897,12 @@ async function runUserOp(userId, body, req, origin) {
         const codeRows = await ownedCodesFor(existing);
         const primary = pickPrimaryCode(codeRows);
         const saveCode = async (patch: any) => { if (primary) must(await sb.from("codes").update(patch).eq("code", primary.code)); };
+        // Set a dated window, on a new code when the account has none.
+        const saveWindow = async (endMs: number) => {
+          if (primary) return saveCode({ ...codeWindowPatch(primary, endMs), ...datedPlan(primary) });
+          if (endMs <= Date.now() || !existing.email) return;
+          await grantCode(existing.email, { tier: "monthly", ...codeWindowPatch({ used_at: iso(Date.now()) }, endMs) });
+        };
         const saveMeta = async (attrs: any) => { must(await sb.auth.admin.updateUserById(userId, attrs)); };
         const before = accountStatusOf(primary, existing.user_metadata || {}, { appSuspended: !!existing.app_metadata?.suspended });
         let after: any = before;
@@ -894,7 +947,8 @@ async function runUserOp(userId, body, req, origin) {
           await saveMeta({ user_metadata: meta });
           action = "terminate_subscription";
         } else if (op === "set_unlimited") {
-          await saveCode({ tier: "lifetime", days: 0, used: true });
+          if (primary) await saveCode({ tier: "lifetime", days: 0, used: true });
+          else if (existing.email) await grantCode(existing.email, { tier: "lifetime", days: 0 });
           const meta = { ...(existing.user_metadata || {}) };
           meta.subscription = "active"; meta.subTier = "lifetime"; meta.subEnd = null; meta.days = 0;
           await saveMeta({ user_metadata: meta });
@@ -904,7 +958,8 @@ async function runUserOp(userId, body, req, origin) {
           const days = tier === "lifetime" ? 0 : tier === "yearly" ? 365 : 30;
           // The new plan starts now. Keeping the old used_at made a customer who
           // joined months ago expire the moment the admin set a monthly plan.
-          await saveCode({ tier, days, used: true, used_at: iso(Date.now()) });
+          if (primary) await saveCode({ tier, days, used: true, used_at: iso(Date.now()) });
+          else if (existing.email) await grantCode(existing.email, { tier, days });
           const meta = { ...(existing.user_metadata || {}) };
           meta.subscription = tier === "lifetime" ? "active" : tier;
           meta.subTier = tier; meta.days = days; meta.subStart = iso(Date.now());
@@ -917,29 +972,25 @@ async function runUserOp(userId, body, req, origin) {
           const n = Math.floor(Number(body?.days) || 0);
           // "Add 7 days" on a lifetime licence used to turn it into a 7-day one.
           if (before.unlimited) return json({ error: "ALREADY_UNLIMITED" }, 409, origin);
-          if (primary) {
-            const end = expiryMs(primary);
-            const base = (end != null && end > Date.now()) ? end : Date.now();
-            const newEnd = base + n * DAY_MS;
-            await saveCode({ ...codeWindowPatch(primary, newEnd), ...datedPlan(primary) });
-          }
           const meta = existing.user_metadata || {};
           const curEnd = parseWhen(meta.subEnd);
           const fake = curEnd != null && (meta.subTier === "lifetime" || (curEnd - (parseWhen(meta.subStart) ?? Date.now())) > LIFETIME_MIN_MS);
           const base = (!fake && curEnd != null && curEnd > Date.now()) ? curEnd : Date.now();
+          const codeEnd = primary ? expiryMs(primary) : base;
+          await saveWindow((codeEnd != null && codeEnd > Date.now() ? codeEnd : Date.now()) + n * DAY_MS);
           await saveMeta({ user_metadata: datedMeta(base + n * DAY_MS) });
           action = "adjust_days";
         } else if (op === "set_remaining") {
           const n = Math.max(0, Math.floor(Number(body?.days) || 0));
           const newEnd = Date.now() + n * DAY_MS;
-          await saveCode({ ...codeWindowPatch(primary, newEnd), ...datedPlan(primary) });
+          await saveWindow(newEnd);
           await saveMeta({ user_metadata: datedMeta(newEnd) });
           action = "set_remaining";
         } else if (op === "set_end") {
           const endMs = parseWhen(body?.end);
           // A date that cannot be read used to end the subscription on the spot.
           if (endMs == null) return json({ error: "INVALID_DATE" }, 400, origin);
-          await saveCode({ ...codeWindowPatch(primary, endMs), ...datedPlan(primary) });
+          await saveWindow(endMs);
           await saveMeta({ user_metadata: datedMeta(endMs) });
           action = "set_end";
         } else {
@@ -991,6 +1042,8 @@ async function handler(req: Request): Promise<Response> {
     }
 
     /* POST /api/auth/activate — RE-ENABLED (v1.4.5).
+       Only installed app versions that still show a code box call this; the
+       codes themselves are created by the admin, nobody can mint one here.
        Identity comes ONLY from a trusted session (Supabase bearer) or an
        existing code-JWT. No anonymous activation. Implements the contract
        in docs/CONTRACT-activation-v1445.md §3.1. */
@@ -1112,21 +1165,7 @@ async function handler(req: Request): Promise<Response> {
             .sort((a: any, b: any) => (Date.parse(b.used_at) || 0) - (Date.parse(a.used_at) || 0));
           srcCode = used[0]?.code || null;
         }
-        if (srcCode && srcCode !== newRec.code) {
-          const gymRows = must(await sb.from("gyms").select("*").eq("code", srcCode));
-          if (gymRows && gymRows.length) {
-            for (const g of gymRows) {
-              must(await sb.from("gyms").upsert({ code: newRec.code, device_id: g.device_id, data: g.data, saved_at: g.saved_at }, { onConflict: "code,device_id" }));
-            }
-            dataMoved = true;
-          }
-          const { data: dt } = await sb.from("drive_tokens").select("*").eq("code", srcCode).maybeSingle();
-          if (dt) {
-            const copy = { ...dt, code: newRec.code };
-            delete copy.created_at; delete copy.updated_at;
-            await sb.from("drive_tokens").upsert(copy, { onConflict: "code" });
-          }
-        }
+        if (srcCode && srcCode !== newRec.code) dataMoved = await moveGymRows(srcCode, newRec.code);
       } catch (e) { logError("/api/auth/activate","POST","GYMS_COPY_FAILED", String(e), null, req, { traceId, userCode: newRec.code }); }
 
       // subscription update for email holders (metadata mirror)
@@ -1259,23 +1298,36 @@ async function handler(req: Request): Promise<Response> {
       const devId = String(body?.deviceId || "").slice(0, 80);
       const device = { deviceId: devId, name: String(body?.deviceName || "Web App").slice(0, 40), at: Date.now() };
       const suspendedReply = () => json({ error: "SUSPENDED", message: "This account is suspended — contact support" }, 403, origin);
-      const user = await userByEmail(email);
+      let user = await userByEmail(email);
       if ((user?.app_metadata as any)?.suspended === true) return suspendedReply();
       // An owner can hold several codes (trial, then a paid one). Asking for "the"
       // row failed as soon as there were two, and every sign-in minted a new empty
       // trial instead of opening the paid gym.
-      let rec = signInCodeOf(await codesOfEmail(email, user));
+      const owned = await codesOfEmail(email, user);
+      let rec = signInCodeOf(owned);
       if (rec?.revoked) return json({ error: "REVOKED", message: "This licence was revoked — contact support" }, 403, origin);
       if (rec?.account_suspended === true) return suspendedReply();
       if (!rec) {
-        // The trial starts now: without used_at a code never expires.
-        rec = must(await sb.from("codes").insert({
-          code: normCode(randomCode()), tier: "trial", days: 30, source: "trial",
-          used: true, used_at: iso(Date.now()), used_device: devId || null, used_device_name: device.name,
-          owner: email, note: "OTP signup", data_enabled: true, sync_enabled: true, device_limit: 3,
-          devices: devId ? [device] : [],
-        }).select("*").maybeSingle());
-      } else if (devId) {
+        // Signing up opens nothing. The account shows up in the admin's user
+        // list, and the plan the admin sets there (trial included) opens it.
+        if (!user) {
+          user = must(await sb.auth.admin.createUser({
+            email, email_confirm: true,
+            user_metadata: { full_name: String(body?.name || "").trim().slice(0, 100), subscription: "none" },
+          }))?.user;
+        }
+        const meta = user?.user_metadata || {};
+        // The email is proven, so hand over a real sign-in: "check again" can
+        // then open the app as soon as the admin has, with no second code.
+        const { data: link } = await sb.auth.admin.generateLink({ type: "magiclink", email });
+        return json({
+          error: "PENDING_ACTIVATION", tokenHash: link?.properties?.hashed_token || "",
+          message: "تم إنشاء حسابك — تواصل مع الإدارة لتفعيله / Account created — contact us to activate it",
+          user: { id: user?.id, email, name: meta.full_name || email.split("@")[0], subscription: meta.subscription || "none", subEnd: meta.subEnd || 0, subTier: metaTier(meta) || "none" },
+        }, 403, origin);
+      }
+      rec = await startAssignedCode(rec, owned, device);
+      if (devId) {
         const devices: any[] = Array.isArray(rec.devices) ? rec.devices : [];
         if (!devices.some((d) => d.deviceId === devId)) {
           const limit = Number(rec.device_limit) || 3;
@@ -1355,8 +1407,11 @@ async function handler(req: Request): Promise<Response> {
       if (!devices.some((d) => d.deviceId === devId)) {
         return json({ error: "DEVICE_NOT_REGISTERED" }, 403, origin);
       }
-      // Mint exactly like /api/auth/login — same 30d expiry, same claims.
-      return json({ ok: true, token: await signJwt({ code: rec.code, deviceId: devId }) }, 200, origin);
+      // Mint exactly like /api/auth/login — same 30d expiry, same claims. The
+      // record tells the device about a renewal the admin made.
+      const record = toClientRecord(rec);
+      record.days = remainingDays(rec);
+      return json({ ok: true, record, token: await signJwt({ code: rec.code, deviceId: devId }) }, 200, origin);
     }
 
     /* email-identity code discovery —
@@ -1375,18 +1430,22 @@ async function handler(req: Request): Promise<Response> {
       const { data: recs, error } = await sb.from("codes").select("*")
         .in("owner", owners).order("created_at", { ascending: true }).limit(20);
       if (error) return json({ error: "INTERNAL_ERROR" }, 500, origin);
-      const rec = signInCodeOf(recs || []);
-      if (!rec) return json({ error: "NO_CODE" }, 404, origin);
-      if (rec.revoked) { failIp(ip); return json({ error: "REVOKED" }, 403, origin); }
+      let rec = signInCodeOf(recs || []);
       // email kill switch + code-account suspension
       const { data: uFull } = await sb.auth.admin.getUserById(u.id);
-      if ((uFull?.user?.app_metadata as any)?.suspended === true || rec.account_suspended === true) {
+      if ((uFull?.user?.app_metadata as any)?.suspended === true || (rec && !rec.revoked && rec.account_suspended === true)) {
         failIp(ip); return json({ error: "SUSPENDED" }, 403, origin);
       }
+      if (!rec) return json({ error: "NO_CODE" }, 404, origin);
+      if (rec.revoked) { failIp(ip); return json({ error: "REVOKED" }, 403, origin); }
       clearIp(ip);
       // Register this device under the code, same rules as activation.
       const devId = String(body?.deviceId || "").slice(0, 80);
       const devName = String(body?.deviceName || "").slice(0, 40);
+      if (!rec.used) {
+        rec = await startAssignedCode(rec, recs || [], { deviceId: devId, name: devName });
+        must(await sb.auth.admin.updateUserById(u.id, { user_metadata: { ...(uFull?.user?.user_metadata || {}), ...subBlockFromCode(rec) } }));
+      }
       const devices: any[] = Array.isArray(rec.devices) ? rec.devices : [];
       const existing = devices.find((d) => d.deviceId === devId);
       const limit = Number(rec.device_limit) || 3;
@@ -1795,9 +1854,7 @@ async function handler(req: Request): Promise<Response> {
       if (code && String(body?.custom || "").replace(/[^A-Za-z0-9]/g, "").length > 6) {
         return json({ error: "INVALID_FORMAT", message: "Custom codes are exactly 6 characters (A-Z0-9)." }, 400, origin);
       }
-      if (!code) {
-        do { code = normCode(randomCode()); } while ((await sb.from("codes").select("code").eq("code", code).maybeSingle()).data);
-      }
+      if (!code) code = await freshCode();
       const tier = ["monthly", "yearly", "lifetime"].includes(body?.tier) ? body.tier : "monthly";
       // days is the ONLY value the countdown engine reads (tier is a label).
       // v1.4.5: lifetime ALWAYS means 0 days, regardless of what the caller
@@ -2258,6 +2315,7 @@ async function handler(req: Request): Promise<Response> {
         },
       });
       if (error) return json({ error: error.message || "INTERNAL_ERROR" }, 500, origin);
+      if (sm.subTier !== "none") await grantCode(String(newUser?.user?.email || email), { tier: sm.subTier, days: sm.days });
       await logAdminAction(ADMIN_EMAIL, "create_user", "user", newUser?.user?.id, { email, subscription: sm.subscription }, req);
       return json({ id: newUser?.user?.id, email: newUser?.user?.email, ...sm }, 201, origin);
     }

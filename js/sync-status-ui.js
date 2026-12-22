@@ -77,12 +77,12 @@ function ensureAuthBanner() {
   authBanner.dir = "rtl";
   authBanner.innerHTML = `
     <span class="material-symbols-outlined text-alert text-xl">lock</span>
-    <span class="text-sm font-arabic text-alert">تسجيل الدخول للمزامنة انتهى — اضغط لإعادة التفعيل</span>
-    <button id="syncAuthReauthBtn" class="px-3 py-1.5 rounded-lg bg-alert text-black text-xs font-headline font-bold uppercase tracking-wider pressable">إعادة التفعيل</button>
+    <span class="text-sm font-arabic text-alert">تسجيل الدخول للمزامنة انتهى — ادخل من جديد</span>
+    <button id="syncAuthReauthBtn" class="px-3 py-1.5 rounded-lg bg-alert text-black text-xs font-headline font-bold uppercase tracking-wider pressable">تسجيل الدخول</button>
   `;
   document.body.appendChild(authBanner);
   authBanner.querySelector("#syncAuthReauthBtn").addEventListener("click", () => {
-    window.open("activate.html", "_blank");
+    window.location.href = "login.html?reason=login_required";
   });
   return authBanner;
 }

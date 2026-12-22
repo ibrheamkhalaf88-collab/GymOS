@@ -110,10 +110,10 @@ test("store.js: auto-sync suspends after 3 consecutive auth failures, resumes on
   assert.match(resume, /setInterval\(syncNow, 20000\)/);
 });
 
-test("sync-status-ui.js: the auth state shows a persistent re-activate banner", () => {
+test("sync-status-ui.js: the auth state shows a persistent sign-in banner", () => {
   assert.match(ui, /auth: \{ icon: "lock"/);
-  assert.match(ui, /تسجيل الدخول للمزامنة انتهى — اضغط لإعادة التفعيل/);
-  assert.match(ui, /window\.open\("activate\.html", "_blank"\)/);
+  assert.match(ui, /تسجيل الدخول للمزامنة انتهى — ادخل من جديد/);
+  assert.match(ui, /login\.html\?reason=login_required/);
 });
 
 test("app.js: no raw dp_jwt reads; admin panel 401/403 routes to admin-login.html", () => {

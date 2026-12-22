@@ -61,6 +61,8 @@ const auth = {
   admin: {
     listUsers: async ({ page }) => ({ data: { users: page === 1 ? db.users : [] }, error: null }),
     getUserById: async (id) => ({ data: { user: db.users.find((u) => u.id === id) || null }, error: null }),
+    createUser: async (a) => { const u = { id: `u${db.users.length + 1}`, app_metadata: {}, user_metadata: {}, created_at: "2026-01-01T00:00:00Z", ...a }; db.users.push(u); return { data: { user: u }, error: null }; },
+    generateLink: async (a) => ({ data: { properties: { hashed_token: `hash-${a.type}-${a.email}` } }, error: null }),
     updateUserById: async (id, a) => { Object.assign(db.users.find((u) => u.id === id), a); return { data: {}, error: null }; },
   },
 };
@@ -122,14 +124,46 @@ test("OTP sign-in opens the newest licence, does not mint a trial and does not r
   assert.deepEqual(row("PAID01").devices.map((d) => d.deviceId), ["d1"]);
 });
 
-test("a new OTP account gets a trial that really expires", async () => {
-  const r = await call("POST", "/api/auth/verify-otp", { email: "new@test.local", code: await otpFor("new@test.local"), deviceId: "d1" });
+test("signing up opens nothing; the plan the admin sets opens the gym with sync", async () => {
+  const signIn = async () => call("POST", "/api/auth/verify-otp", { email: "new@test.local", name: "New", code: await otpFor("new@test.local"), deviceId: "d1" });
+  let r = await signIn();
+  assert.equal(r.body.error, "PENDING_ACTIVATION");
+  assert.equal(r.body.token, undefined);
+  assert.equal(r.body.tokenHash, "hash-magiclink-new@test.local");
+  assert.equal(db.tables.codes.length, 0);
+  await signIn();
+  assert.equal(db.users.length, 1, "one account, however often they try");
+
+  const op = (b) => call("POST", `/api/admin/users/${db.users[0].id}/actions`, b, adminTok);
+  assert.equal((await op({ op: "set_plan", tier: "trial" })).status, 200);
+  r = await signIn();
   assert.equal(r.status, 200);
-  const c = db.tables.codes[0];
-  assert.equal(c.used, true);
-  assert.equal(daysLeft(c), 30);
-  c.used_at = new Date(Date.now() - 31 * DAY).toISOString();
+  assert.equal(daysLeft(db.tables.codes[0]), 30);
+  assert.equal((await call("GET", "/api/gym", null, r.body.token)).status, 200);
+  await op({ op: "adjust_days", days: 10 });
+  assert.equal(db.tables.codes.length, 1, "later changes reuse the code");
+  assert.equal(daysLeft(db.tables.codes[0]), 40);
+  db.tables.codes[0].used_at = new Date(Date.now() - 41 * DAY).toISOString();
   assert.equal((await call("GET", "/api/gym", null, r.body.token)).body.error, "EXPIRED");
+});
+
+test("a code the admin assigned starts at the next sign-in, after the time already paid, with the gym", async () => {
+  db.users = [user()];
+  db.tables.codes = [codeRow({ code: "OLD001", owner: "gym@test.local" }),
+    codeRow({ code: "NEW001", owner: "gym@test.local", used: false, used_at: null, created_at: new Date().toISOString() })];
+  db.tables.gyms = [{ code: "OLD001", device_id: "", data: { members: [{ id: "m1" }] }, saved_at: "2026-01-01" }];
+  for (let i = 0; i < 2; i++) assert.equal((await call("POST", "/api/auth/mine", { deviceId: "d1" }, "sb-u1")).body.record.code, "NEW001");
+  assert.equal(row("NEW001").used, true);
+  assert.equal(daysLeft(row("NEW001")), 55);
+  assert.equal(db.tables.gyms.find((g) => g.code === "NEW001").data.members.length, 1);
+});
+
+test("a suspended account without a code hears so, and a renewed code reaches a code-only device", async () => {
+  db.users = [user({ app_metadata: { suspended: true } })];
+  assert.equal((await call("POST", "/api/auth/mine", { deviceId: "d1" }, "sb-u1")).body.error, "SUSPENDED");
+  db.tables.codes = [codeRow({ devices: [{ deviceId: "d1" }] })];
+  const r = await call("POST", "/api/auth/refresh", { code: "AAAAAA", deviceId: "d1" });
+  assert.equal(r.body.record.expiresAt, Date.parse(row("AAAAAA").used_at) + 30 * DAY);
 });
 
 test("suspended and revoked accounts cannot sign in with an email code", async () => {
@@ -144,7 +178,7 @@ test("an email code dies after five wrong guesses from any address, and works on
   for (let i = 0; i < 5; i++) assert.equal((await call("POST", "/api/auth/verify-otp", { email: "a@test.local", code: bad })).status, 400);
   assert.equal((await call("POST", "/api/auth/verify-otp", { email: "a@test.local", code: good })).status, 400);
   const next = await otpFor("b@test.local");
-  assert.equal((await call("POST", "/api/auth/verify-otp", { email: "b@test.local", code: next })).status, 200);
+  assert.equal((await call("POST", "/api/auth/verify-otp", { email: "b@test.local", code: next })).body.error, "PENDING_ACTIVATION");
   assert.equal((await call("POST", "/api/auth/verify-otp", { email: "b@test.local", code: next })).status, 400);
 });
 

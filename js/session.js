@@ -16,9 +16,10 @@ const SESSION_KEY = "dp_current_user";
 const EMAIL_KEY = "dp_user_email";
 const ID_KEY = "dp_user_id";
 
-// Device-local trials (TRI-… local fallback, TRIAL-… demo-minted) belong to
-// the DEVICE, not to a person: their namespace may follow the device when a
-// real activation code takes over (see activate.js → store.adoptNamespace).
+// Device-local trials (TRI-…, TRIAL-…) were minted by older versions without
+// asking the server. They open nothing any more (access.js), and their
+// namespace follows the device when a real licence takes over
+// (cloud-link.js → store.adoptNamespace).
 export function isTrialSessionId(id) {
   return /^(TRI|TRIAL)-/i.test(String(id || ""));
 }
@@ -48,6 +49,7 @@ export function writeSession(user = {}) {
     subEnd: toMs(user.subEnd),
     subTier: String(user.subTier || "standard"),
     loginAt: now,
+    ...(user.suspended === true ? { suspended: true } : {}),
   };
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session));
@@ -55,6 +57,22 @@ export function writeSession(user = {}) {
     localStorage.setItem(ID_KEY, session.id);
   } catch { return null; }
   return session;
+}
+
+// The session of a Supabase account (email or Google), from the server's copy of
+// the user. No plan on record means "none": only the admin opens an account.
+export function accountSession(user) {
+  const meta = user.user_metadata || {};
+  return {
+    id: user.id,
+    email: user.email,
+    name: meta.name || meta.full_name || String(user.email || "").split("@")[0],
+    subscription: meta.subscription || "none",
+    subStart: meta.subStart,
+    subEnd: meta.subEnd,
+    subTier: meta.subTier || "none",
+    suspended: user.app_metadata?.suspended === true,
+  };
 }
 
 // The session an activation-code login / activation / trial creates.

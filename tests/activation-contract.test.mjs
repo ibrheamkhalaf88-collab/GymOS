@@ -25,10 +25,8 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
 
 const api = read('supabase/functions/gymos-api/index.ts');
 const migration = read('supabase/migrations/0011_code_account_status_source.sql');
-const activateJs = read('js/activate.js');
 const loginJs = read('js/login.js');
 const accessJs = read('js/access.js');
-const appJs = read('js/app.js');
 
 /**
  * Slice a route's handler block: from `path === "<route>"` (the `occ`-th
@@ -310,17 +308,10 @@ test('every §4 error code exists server-side', () => {
     '§4/§3.1: the used-code error (CODE_USED / CODE_ALREADY_USED) is missing from the server');
 });
 
-test('client error maps carry SUSPENDED, SUB_EXPIRED and ACTIVATION_DISABLED in all four files', () => {
-  // §11.2 — hardcoded bilingual literals per the existing errors{} pattern.
-  const files = [
-    ['js/activate.js', activateJs],
-    ['js/login.js', loginJs],
-    ['js/access.js', accessJs],
-    ['js/app.js', appJs],
-  ];
-  for (const [name, src] of files) {
-    for (const key of ['SUSPENDED', 'SUB_EXPIRED', 'ACTIVATION_DISABLED']) {
-      assert.ok(src.includes(key), `${name}: error map is missing "${key}" (§11.2)`);
-    }
+test('no screen offers a code box or a self-service trial: the admin opens accounts', () => {
+  for (const f of ['activate.html', 'js/activate.js', 'js/access.js', 'js/app.js', 'js/db.js', 'login.html', 'auth/callback.html']) {
+    const src = read(f);
+    assert.ok(!/trialBtn|digit-input|#trial|\/api\/auth\/activate|30 \* 86400000,\n\s*subTier/.test(src), f);
   }
+  assert.ok(loginJs.includes('SUSPENDED') && accessJs.includes('SUSPENDED'));
 });

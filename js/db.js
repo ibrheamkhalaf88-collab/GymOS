@@ -6,7 +6,6 @@
 
 import { appConfig } from "./config.js";
 import { sanitizeCode, validatePassword } from "./validate.js";
-import { getDeviceId } from "./license.js";
 
 const API = () => String(appConfig.apiUrl || "").replace(/\/+$/, "");
 
@@ -160,32 +159,6 @@ export async function remintJwt(code) {
   return null;
 }
 
-/* ---------------- Activation identity ----------------
-   The server never activates a code anonymously: it wants the Supabase email
-   session or the JWT of the code already on this device. Returns "" when the
-   visitor has neither, so callers can ask for a login instead of sending a
-   request that is certain to 401 (and counts toward the IP lockout). */
-async function activationBearer() {
-  try {
-    const { supabase } = await import("./supabase-client.js");
-    const { data } = (await supabase?.auth.getSession()) || {};
-    if (data?.session?.access_token) return data.session.access_token;
-  } catch { /* no email session — try the code token */ }
-  const jwt = getJwt();
-  if (jwt) return jwt;
-  let code = "";
-  try { code = JSON.parse(localStorage.getItem("dp_license") || "null")?.code || ""; } catch { /* corrupt licence */ }
-  return code ? (await remintJwt(code)) || "" : "";
-}
-
-// The activate route has its own error vocabulary; the screens share one.
-const ACTIVATE_ERRORS = {
-  CODE_NOT_FOUND: "NOT_FOUND",
-  CODE_REVOKED: "REVOKED",
-  CODE_ALREADY_USED: "ALREADY_USED",
-  UNAUTHORIZED: "LOGIN_REQUIRED",
-};
-
 /* ---------------- Shared helpers ---------------- */
 export function normalizeCode(raw) {
   const clean = String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -194,25 +167,6 @@ export function normalizeCode(raw) {
 
 /* ---------------- Public API ---------------- */
 export const codesDb = {
-  async activate(code, deviceInfo) {
-    const id = sanitizeCode(code);
-    if (!id) return { ok: false, error: "INVALID_FORMAT" };
-    try {
-      const bearer = await activationBearer();
-      if (!bearer) return { ok: false, error: "LOGIN_REQUIRED" };
-      const r = await api("/api/auth/activate", {
-        method: "POST",
-        bearer,
-        body: { code: id, deviceId: deviceInfo?.deviceId || getDeviceId(), deviceName: deviceInfo?.deviceName || "Web App" },
-      });
-      setJwt(r.token);
-      sessionStorage.setItem("dp_code", r.record.code);
-      return { ok: true, record: r.record, alreadyUsed: !!r.idempotent };
-    } catch (err) {
-      return { ok: false, error: ACTIVATE_ERRORS[err.code] || err.code || "FAILED", secs: err.secs };
-    }
-  },
-
   async verifyClientLogin(code, password) {
     const id = sanitizeCode(code);
     if (!id) return { ok: false, error: "INVALID_FORMAT" };
@@ -230,17 +184,6 @@ export const codesDb = {
     } catch (err) {
       return { ok: false, error: err.code || "FAILED", secs: err.secs };
     }
-  },
-
-  async setClientPassword(code, password) {
-    const id = sanitizeCode(code);
-    if (!id || !validatePassword(password)) throw new Error("Weak password / كلمة السر ضعيفة");
-    // auth:true is essential — the server reads the code from the JWT that
-    // activate() just stored. It answers { ok: true } with no token, so the
-    // stored one must be left alone.
-    await api("/api/auth/set-password", { method: "POST", auth: true, body: { code: id, password } });
-    sessionStorage.setItem("dp_code", id);
-    return true;
   },
 
   async changeClientPassword(code, currentPw, newPw) {

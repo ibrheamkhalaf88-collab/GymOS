@@ -73,7 +73,7 @@
   <script type="module">
     import { supabase } from '../js/supabase-client.js';
     import { APP_BASE } from '../js/config.js';
-    import { writeSession } from '../js/session.js';
+    import { accountSession, writeSession } from '../js/session.js';
     import { store } from '../js/store.js';
 
     const statusEl = document.getElementById('cbStatus');
@@ -282,37 +282,10 @@
       if (done) return;
       done = true;
 
-      const meta = user.user_metadata || {};
-
-      // Ensure trial metadata exists for new users
-      if (!meta.subscription) {
-        try {
-          await supabase.auth.updateUser({
-            data: {
-              subscription: 'trial',
-              subStart: NOW,
-              subEnd: NOW + 30 * 86400000,
-              subTier: 'free_trial',
-            },
-          });
-        } catch (err) {
-          console.warn('metadata update failed:', err);
-        }
-      }
-
-      // Persist user data for app access — via the single session writer
-      // (INV5), same normalised shape as every other login path.
+      // Via the single session writer (INV5), same shape as every other login.
+      // A new account opens nothing by itself: the admin activates it.
       store.ensureCodeSession();
-      writeSession({
-        id: user.id,
-        email: user.email,
-        name: meta.name || meta.full_name || (user.email && user.email.split('@')[0]) || 'User',
-        status: 'active',
-        subscription: meta.subscription || 'trial',
-        subStart: meta.subStart || NOW,
-        subEnd: meta.subEnd || NOW + 30 * 86400000,
-        subTier: meta.subTier || 'free_trial',
-      });
+      writeSession(accountSession(user));
 
       // Ensure Supabase session is persisted in localStorage (it should be automatic, but verify)
       try {

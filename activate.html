@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0, viewport-fit=cover" name="viewport"/>
-<title>Digital Pulse - Activation Code</title>
+<title>Digital Pulse - Activate your account</title>
   <link rel="manifest" href="manifest.webmanifest" />
 <script src="vendor/tailwind.js"></script>
 <script src="js/tailwind-config.js"></script>
@@ -27,16 +27,6 @@
   .neon-shadow { box-shadow: 0 0 12px rgba(195,244,0,.4); }
   .bilingual-block { display: flex; flex-direction: column; gap: 0.25rem; }
   .arabic-text { font-family: 'Manrope', sans-serif; opacity: 0.8; font-size: 0.85em; }
-  .digit-input {
-    width: 3rem; height: 4rem; text-align: center;
-    font-family: 'Space Grotesk', sans-serif;
-    font-size: 2rem; font-weight: 700;
-    background-color: #000000; border: 1px solid #333333; color: #ccff00;
-    border-radius: 1rem; transition: all 0.2s ease;
-  }
-  .digit-input:focus { outline: none; border-color: #C3F400; box-shadow: 0 0 8px rgba(195,244,0,.3); background-color: #171717; }
-  .digit-input.success { background-color: #ccff00 !important; color: #000000 !important; border-color: #ccff00 !important; box-shadow: 0 0 15px rgba(204,255,0,.6); }
-  .digit-input.error { background-color: #ff3366 !important; color: #ffffff !important; border-color: #ff3366 !important; box-shadow: 0 0 15px rgba(255,51,102,.6); }
   .auth-btn { display:flex; align-items:center; justify-content:center; gap:.5rem; width:100%; padding:.75rem 1.25rem; background:#CCFF00; color:#000; font-family:'Space Grotesk',sans-serif; font-size:.9375rem; font-weight:700; border:none; border-radius:.75rem; cursor:pointer; transition:all .2s ease; text-transform:uppercase; letter-spacing:.08em; }
   .auth-btn:hover { background:#B8E600; transform:scale(1.01); } .auth-btn:active { transform:scale(.98); }
   body { min-height: 100dvh; height: 100dvh; display: flex; flex-direction: column; }
@@ -64,16 +54,10 @@
 <body class="font-body antialiased cyber-grid" style="background-color: rgb(0, 0, 0); color: #e2e4cf;">
 <header class="flex justify-center items-center w-full z-50 border-b border-[#444933] shadow-sm" style="background-color:#000;">
   <div class="flex flex-col items-center text-center">
-    <span class="font-headline text-sm tracking-widest uppercase" style="color:#C3F400;">Enter Activation Code</span>
-    <span class="arabic-text text-xs opacity-60" dir="rtl">أدخل رمز التفعيل</span>
+    <span class="font-headline text-sm tracking-widest uppercase" style="color:#C3F400;">Activate your account</span>
+    <span class="arabic-text text-xs opacity-60" dir="rtl">تفعيل الحساب</span>
   </div>
 </header>
-
-<!-- User Email Display -->
-<div id="userEmailBanner" class="hidden w-full px-4 py-2 bg-primary/10 border-b border-primary/30 text-center">
-  <span class="text-xs uppercase tracking-widest font-headline text-primary opacity-60">Activating for / التفعيل لـ:</span>
-  <span id="userEmailDisplay" class="font-headline text-sm text-primary ml-2 break-all"></span>
-</div>
 
 <main>
   <div class="auth-card border border-[#444933] rounded-xl shadow-2xl relative overflow-hidden" style="background-color: rgb(0, 0, 0);">
@@ -87,70 +71,23 @@
         <h2 class="font-headline text-xl uppercase tracking-tighter arabic-text" dir="rtl" style="color:#c4c9ac;">تفعيل النظام</h2>
       </div>
       <div class="bilingual-block max-w-sm" style="color:#c4c9ac;">
-        <p class="font-medium">Enter the unique 6-digit license key provided to your facility.</p>
-        <p class="arabic-text mt-1" dir="rtl">أدخل مفتاح الترخيص المكون من 6 أرقام والمزود لمنشأتك.</p>
-        <div class="mt-4 p-3 border border-[#444933] rounded bg-[#333627]/30">
-          <p class="text-xs uppercase tracking-widest opacity-60 mb-1">Support / الدعم</p>
-          <a id="supportLink" href="#" class="font-headline" style="color:#C3F400;">+972 568 802 803</a>
-        </div>
+        <p class="text-lg font-medium" dir="rtl" style="color:#e2e4cf;">تواصل معنا وبنفتحلك الحساب من عندنا. ما في كود تدخله.</p>
+        <p class="arabic-text mt-1">Contact us and we will open your account. There is no code to enter.</p>
       </div>
     </div>
 
-    <!-- Why an account? — shown only when the visitor has NO session (js/activate.js):
-         a brand-new customer lands here holding only a code, and the sudden email ask
-         reads like a paywall. Arabic first (RTL), then English. -->
-    <div id="whyAccountNotice" class="hidden mb-5 p-3 border border-[#444933] rounded-lg text-center" style="background-color: rgba(51,54,39,.3);">
-      <p class="text-sm font-medium leading-relaxed" dir="rtl" style="color:#e2e4cf;">التفعيل يتطلب حساب مجاني (إيميل فقط) — ننشئه لحماية بياناتك وربط أجهزتك</p>
-      <p class="arabic-text text-xs mt-1 leading-relaxed" dir="ltr" style="color:#8e9379;">Activation requires a free account (email only) — it protects your data and links your devices</p>
+    <div class="flex flex-col gap-3">
+      <a id="contactBtn" href="https://wa.me/972568802803" target="_blank" rel="noopener" class="auth-btn">
+        <span class="flex flex-col items-center">
+          <span dir="rtl">💬 تواصل مع الإدارة على واتساب</span>
+          <span class="text-xs opacity-80">Contact us on WhatsApp</span>
+        </span>
+      </a>
+      <a href="tel:+972568802803" dir="ltr" class="text-center font-headline text-sm" style="color:#C3F400;">📞 +972 568 802 803</a>
+      <a href="login.html?reason=login_required" class="w-full py-3 text-center text-sm rounded-lg border border-[#444933] hover:border-[#C3F400] transition-colors" style="color:#c7c6c6;">
+        حسابي مفعّل — تسجيل الدخول / Sign in
+      </a>
     </div>
-
-    <form id="activationForm" autocomplete="off">
-      <div class="form-field">
-        <div class="flex justify-center gap-2 sm:gap-3" dir="ltr">
-          <input aria-label="Digit 1" autofocus class="digit-input" maxlength="1" type="text"/>
-          <input aria-label="Digit 2" class="digit-input" maxlength="1" type="text"/>
-          <input aria-label="Digit 3" class="digit-input" maxlength="1" type="text"/>
-          <span class="text-3xl font-light self-center" style="color:#444933;">-</span>
-          <input aria-label="Digit 4" class="digit-input" maxlength="1" type="text"/>
-          <input aria-label="Digit 5" class="digit-input" maxlength="1" type="text"/>
-          <input aria-label="Digit 6" class="digit-input" maxlength="1" type="text"/>
-        </div>
-      </div>
-
-      <div id="manualBlock" class="form-field flex flex-col gap-2">
-        <label class="text-xs uppercase tracking-widest opacity-60 px-1" style="color:#c4c9ac;">Manual Activation / التنشيط اليدوي</label>
-        <input id="manualCode" class="auth-input" placeholder="Enter Code Manually / أدخل الرمز يدوياً" type="text"/>
-      </div>
-
-      <div id="passBlock" class="form-field flex flex-col gap-2 hidden">
-        <label class="text-xs uppercase tracking-widest opacity-60 px-1" style="color:#c4c9ac;">Website Password / كلمة سر موقعك</label>
-        <input id="clientPass" class="auth-input" placeholder="••••••••" type="password"/>
-      </div>
-
-      <div class="msg-area flex flex-col gap-3">
-        <button id="verifyBtn" type="submit" class="auth-btn">
-          <div class="flex flex-col items-center">
-            <span id="verifyLabel">VERIFY</span>
-            <span class="text-xs opacity-80" dir="rtl">تحقق</span>
-          </div>
-          <span class="material-symbols-outlined">arrow_forward</span>
-        </button>
-        <a id="requestBtn" href="#" class="w-full py-3 bg-transparent font-body font-medium text-sm rounded-lg border border-transparent hover:border-[#444933] transition-colors duration-150 flex items-center justify-center" style="color:#c7c6c6;">
-          <div class="flex flex-col items-center">
-            <span class="">Request New Code</span>
-            <span class="arabic-text mt-1" dir="rtl">طلب كود جديد</span>
-          </div>
-        </a>
-        <button id="modeToggle" type="button" class="w-full py-2 text-xs uppercase tracking-widest font-headline opacity-70 hover:opacity-100 transition-opacity" style="color:#c7c6c6;">
-          👤 Already activated? Client login / دخول العملاء
-        </button>
-        <button id="trialBtn" type="button" class="w-full py-3 rounded-lg border border-primary/40 text-primary font-headline font-bold uppercase tracking-widest text-sm hover:bg-primary/10 active:scale-95 transition-all flex items-center justify-center gap-2">
-          🎁 Free 30-Day Trial / <span class="font-arabic normal-case">تجربة مجانية شهر</span>
-        </button>
-      </div>
-
-      <div class="h-0 overflow-visible"><p id="actMsg" class="text-sm text-center"></p></div>
-    </form>
   </div>
 </main>
 

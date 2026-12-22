@@ -16,6 +16,9 @@
 // the server be the authority that actually matters.
 // ============================================================
 
+import { appConfig } from "./config.js";
+import { accountSession, isTrialSessionId, readSession, writeSession } from "./session.js";
+
 const LICENSE_KEY = "dp_license";
 const SESSION_KEY = "dp_current_user";
 
@@ -23,7 +26,7 @@ export const DAY = 86400000;
 
 export const FULL = "full";         // everything works
 export const READONLY = "readonly"; // expired — read + export, no writes
-export const LOCKED = "locked";     // no licence at all — must activate
+export const LOCKED = "locked";     // not opened by the admin yet
 
 /* ---------------------------------------------------------------
    Pure logic — no DOM, no storage. Directly unit-tested.
@@ -32,11 +35,19 @@ export function computeAccess(input = {}, now = Date.now()) {
   const lic = input.lic || null;
   const user = input.user || null;
 
-  // 1) A licence record (activation code, or the server-issued trial)
-  //    is authoritative — it knows the real expiry instant.
-  if (lic && lic.suspended) {
-    const base = { code: String(lic.code || ""), tier: String(lic.tier || "standard"), owner: String(lic.owner || ""), expiresAt: Number(lic.expiresAt) || 0, isTrial: false, isLifetime: false };
+  // 0) An admin suspension beats every licence on the device.
+  if (lic?.suspended || user?.suspended) {
+    const base = { code: String(lic?.code || ""), tier: String(lic?.tier || "standard"), owner: String(lic?.owner || ""), expiresAt: Number(lic?.expiresAt) || 0, isTrial: false, isLifetime: false };
     return { ...base, state: READONLY, reason: "suspended", daysLeft: 0 };
+  }
+
+  // 1) A licence record is authoritative — it knows the real expiry instant.
+  //    Except a trial this device once gave itself: only the admin opens an
+  //    account, so that one keeps the data readable and nothing more.
+  if (lic && isTrialSessionId(lic.code)) {
+    const own = isTrialSessionId(user?.id) ? null : computeAccess({ user }, now);
+    if (own?.state === FULL) return own;
+    return { state: READONLY, reason: "trial_expired", daysLeft: 0, code: String(lic.code), tier: "trial", owner: String(lic.owner || ""), expiresAt: 0, isTrial: true, isLifetime: false };
   }
 
   if (lic) {
@@ -59,10 +70,6 @@ export function computeAccess(input = {}, now = Date.now()) {
 
   // 2) No licence record. Email signups (js/signup.js) never write one,
   //    they only keep a session — so fall back to that.
-  if (user && user.suspended) {
-    return { state: READONLY, reason: "suspended", daysLeft: 0, code: "", tier: "standard", owner: "", expiresAt: 0, isTrial: false, isLifetime: false };
-  }
-
   if (user && (user.subscription === "active" || user.subscription === "trial")) {
     const subEnd = Number(user.subEnd);
     const isTrial = user.subscription === "trial";
@@ -153,6 +160,13 @@ export function requireWrite(what = "") {
 const BRAND = "#CCFF00";
 const INK = "#c4c9ac";
 
+/** A WhatsApp chat with the admin that already says who is asking. */
+export function contactLink(text = "مرحباً، أريد تفعيل حسابي في Digital Pulse") {
+  const { lic, user } = readInputs();
+  const who = user?.email || lic?.code || "";
+  return `https://wa.me/${appConfig.supportWhatsApp}?text=${encodeURIComponent(who ? `${text} (${who})` : text)}`;
+}
+
 const HTML = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => HTML[c]);
 
@@ -165,25 +179,23 @@ function fmtDate(ts) {
 
 function gateContent(a) {
   const isLocked = a.state === LOCKED;
-  // Suspended ≠ expired (contract §1): an admin suspension gets its own title,
-  // its own message and NO inline activation form — the server's §3.1 gate
-  // makes a suspension un-liftable by codes, so the form would only invite a
-  // guaranteed SUSPENDED rejection.
+  // Suspended ≠ expired (contract §1): an admin suspension gets its own title
+  // and message. No state offers a code box or a trial: the admin opens accounts.
   const isSuspended = a.reason === "suspended";
   const when = fmtDate(a.expiresAt);
-  const title = isSuspended ? "Account suspended" : isLocked ? "Activate your gym" : "Free trial ended";
-  const titleAr = isSuspended ? "الحساب موقوف إدارياً" : isLocked ? "فعّل التطبيق" : "انتهت الفترة المجانية";
-  const icon = isSuspended ? "⛔" : isLocked ? "🔑" : "⏳";
+  const title = isSuspended ? "Account suspended" : isLocked ? "Account not activated" : a.isTrial ? "Free trial ended" : "Subscription ended";
+  const titleAr = isSuspended ? "الحساب موقوف إدارياً" : isLocked ? "الحساب غير مفعّل" : a.isTrial ? "انتهت الفترة المجانية" : "انتهى الاشتراك";
+  const icon = isSuspended ? "⛔" : isLocked ? "🔒" : "⏳";
   const message = isSuspended
     ? "This account was suspended by the administrator. Your data is safe — you can still view, search and export everything — but changes are paused until the suspension is lifted."
     : isLocked
-    ? "Enter the activation code we sent you to start managing your gym."
-    : "Your data is safe. You can still view, search and export everything.";
+    ? "Contact us and we will open your account. There is no code to enter."
+    : "Contact us to renew. Your data is safe: you can still view, search and export everything.";
   const messageAr = isSuspended
     ? "تم إيقاف هذا الحساب من قِبل الإدارة. بياناتك محفوظة — ما زال بإمكانك عرض أعضائك والبحث وتصدير كل شيء — لكن التعديلات متوقفة حتى يُرفع الإيقاف."
     : isLocked
-    ? "أدخل كود التفعيل الذي أرسلناه لك لبدء إدارة صالتك."
-    : "بياناتك محفوظة. لا يزال بإمكانك عرض وبحث وتصدير كل شيء.";
+    ? "تواصل معنا وبنفتحلك الحساب من عندنا. ما في كود تدخله."
+    : "تواصل معنا للتجديد. بياناتك محفوظة، ولا يزال بإمكانك عرض وبحث وتصدير كل شيء.";
 
   return `
     <div style="text-align:center;margin-bottom:20px">
@@ -207,47 +219,16 @@ function gateContent(a) {
         ✕ Adding or editing members<br />✕ Payments and check-ins
       </div>
     </div>` : ""}
-    ${isSuspended ? "" : `
-    <!-- Inline activation form -->
-    <form id="activationFormInline" class="space-y-4" autocomplete="off">
-      <div class="flex justify-center gap-2 sm:gap-3" dir="ltr" style="margin-bottom: 8px;">
-        <input aria-label="Digit 1" autofocus class="digit-input" maxlength="1" type="text" autocapitalize="characters" style="flex: 1 1 0; min-width: 0; max-width: 3rem; height: 4rem; text-align: center; font-family: 'Space Grotesk', sans-serif; font-size: 2rem; font-weight: 700; background-color: #000000; border: 1px solid #333333; color: #ccff00; border-radius: 1rem; transition: all 0.2s ease;" />
-        <input aria-label="Digit 2" class="digit-input" maxlength="1" type="text" autocapitalize="characters" style="flex: 1 1 0; min-width: 0; max-width: 3rem; height: 4rem; text-align: center; font-family: 'Space Grotesk', sans-serif; font-size: 2rem; font-weight: 700; background-color: #000000; border: 1px solid #333333; color: #ccff00; border-radius: 1rem; transition: all 0.2s ease;" />
-        <input aria-label="Digit 3" class="digit-input" maxlength="1" type="text" autocapitalize="characters" style="flex: 1 1 0; min-width: 0; max-width: 3rem; height: 4rem; text-align: center; font-family: 'Space Grotesk', sans-serif; font-size: 2rem; font-weight: 700; background-color: #000000; border: 1px solid #333333; color: #ccff00; border-radius: 1rem; transition: all 0.2s ease;" />
-        <span class="text-3xl font-light self-center" style="color:#444933;">-</span>
-        <input aria-label="Digit 4" class="digit-input" maxlength="1" type="text" autocapitalize="characters" style="flex: 1 1 0; min-width: 0; max-width: 3rem; height: 4rem; text-align: center; font-family: 'Space Grotesk', sans-serif; font-size: 2rem; font-weight: 700; background-color: #000000; border: 1px solid #333333; color: #ccff00; border-radius: 1rem; transition: all 0.2s ease;" />
-        <input aria-label="Digit 5" class="digit-input" maxlength="1" type="text" autocapitalize="characters" style="flex: 1 1 0; min-width: 0; max-width: 3rem; height: 4rem; text-align: center; font-family: 'Space Grotesk', sans-serif; font-size: 2rem; font-weight: 700; background-color: #000000; border: 1px solid #333333; color: #ccff00; border-radius: 1rem; transition: all 0.2s ease;" />
-        <input aria-label="Digit 6" class="digit-input" maxlength="1" type="text" autocapitalize="characters" style="flex: 1 1 0; min-width: 0; max-width: 3rem; height: 4rem; text-align: center; font-family: 'Space Grotesk', sans-serif; font-size: 2rem; font-weight: 700; background-color: #000000; border: 1px solid #333333; color: #ccff00; border-radius: 1rem; transition: all 0.2s ease;" />
-      </div>
-      <div id="manualBlockInline" class="flex flex-col gap-2 mb-2" style="display: none;">
-        <label class="text-xs uppercase tracking-widest opacity-60 px-1" style="color:#c4c9ac;">Manual Activation / التنشيط اليدوي</label>
-        <input id="manualCodeInline" class="w-full bg-[#171717] border border-[#333333] rounded-lg py-4 px-4 font-headline tracking-widest focus:outline-none focus:border-[#C3F400] focus:ring-1 focus:ring-[#C3F400]/30 transition-all placeholder:opacity-40" placeholder="Enter Code Manually / أدخل الرمز يدوياً" style="color: #CCFF00;" type="text"/>
-      </div>
-      <p id="actMsgInline" class="text-sm text-center min-h-[1.5em]" style="color:#ff3366;"></p>
-      <button type="submit" class="w-full py-4 font-headline font-bold text-lg rounded-lg neon-shadow hover:bg-[#abd600] active:scale-95 transition-all duration-150 uppercase tracking-widest flex items-center justify-center gap-2" style="background-color: #CCFF00; color: #000000; box-shadow: 0 0 20px rgba(204, 255, 0, 0.5);">
-        <div class="flex flex-col items-center">
-          <span>VERIFY</span>
-          <span class="text-xs opacity-80" dir="rtl">تحقق</span>
-        </div>
-        <span class="material-symbols-outlined">arrow_forward</span>
-      </button>
-      <div class="flex gap-2">
-        <button type="button" id="toggleManualBtn" class="flex-1 py-2 text-xs uppercase tracking-widest font-headline opacity-70 hover:opacity-100 transition-opacity" style="color:#c7c6c6; background: transparent; border: none;">Show manual entry / إدخال يدوي</button>
-      </div>
-    </form>`}
-    ${isLocked ? `<a href="activate.html#trial" style="display:block;text-align:center;margin-top:10px;background:transparent;color:${INK};font-weight:700;padding:13px;border-radius:12px;text-decoration:none;border:1px solid #333527;font-size:13.5px">
-      Start a 30-day free trial
-      <span style="display:block;font-size:11px;font-weight:600;opacity:.7" dir="rtl">ابدأ تجربة مجانية ٣٠ يوم</span>
-    </a>` : ""}
-    ${isSuspended
-      ? `<p style="text-align:center;font-size:11.5px;color:#6b6f5a;margin:14px 0 0;line-height:1.6">
-          تواصل مع الإدارة لرفع الإيقاف
-          <span style="display:block">Contact your administrator to lift the suspension</span>
-        </p>`
-      : `<p style="text-align:center;font-size:11.5px;color:#6b6f5a;margin:14px 0 0;line-height:1.6">
-      Need a code? Contact us on WhatsApp
-      <span dir="rtl" style="display:block">تحتاج كود؟ تواصل معنا على واتساب</span>
-    </p>`}
+    <a id="gateContact" href="${esc(contactLink())}" target="_blank" rel="noopener" style="display:block;text-align:center;background:${BRAND};color:#000;font-weight:800;padding:15px;border-radius:12px;text-decoration:none;font-size:15px">
+      💬 تواصل مع الإدارة على واتساب
+      <span style="display:block;font-size:11.5px;font-weight:600;opacity:.75">Contact us on WhatsApp</span>
+    </a>
+    <a href="tel:${esc(appConfig.supportPhone.replace(/\s/g, ""))}" dir="ltr" style="display:block;text-align:center;margin-top:12px;color:${INK};font-size:13.5px;text-decoration:none">📞 ${esc(appConfig.supportPhone)}</a>
+    <button type="button" id="gateRecheckBtn" style="display:block;width:100%;margin-top:14px;min-height:48px;background:transparent;color:${BRAND};font-weight:700;border-radius:12px;border:1px solid #4a5a10;font-size:13.5px;cursor:pointer">
+      فعّلتوا حسابي؟ تحقّق الآن / Check again
+    </button>
+    <p id="gateMsg" role="status" style="text-align:center;font-size:12.5px;color:#ffb9a0;margin:10px 0 0;min-height:1.4em"></p>
+    <a href="login.html?reason=login_required" style="display:block;text-align:center;font-size:12.5px;color:${INK};text-decoration:underline">عندي حساب ثاني — تسجيل الدخول / Sign in</a>
     ${!isLocked ? `<button type="button" id="gateReadOnlyBtn" style="display:block;width:100%;margin-top:14px;min-height:48px;background:transparent;color:${INK};font-weight:700;border-radius:12px;border:1px solid #333527;font-size:13.5px;cursor:pointer">
       متابعة للعرض فقط / Continue read-only
     </button>` : ""}`;
@@ -277,122 +258,20 @@ export function showGate(access = getAccess()) {
   
   document.getElementById("gateReadOnlyBtn")?.addEventListener("click", hideGate);
 
-  // Wire up the inline activation form
-  const form = document.getElementById("activationFormInline");
-  const msgEl = document.getElementById("actMsgInline");
-  const digitInputs = form?.querySelectorAll(".digit-input");
-  const manualBlock = document.getElementById("manualBlockInline");
-  const manualCodeInput = document.getElementById("manualCodeInline");
-  const toggleManualBtn = document.getElementById("toggleManualBtn");
-  let useManual = false;
-
-  // Auto-focus and auto-advance digit inputs
-  if (digitInputs) {
-    digitInputs.forEach((input, idx) => {
-      input.addEventListener("input", (e) => {
-        if (e.target.value && idx < digitInputs.length - 1) {
-          digitInputs[idx + 1].focus();
-        }
-      });
-      input.addEventListener("keydown", (e) => {
-        if (e.key === "Backspace" && !e.target.value && idx > 0) {
-          digitInputs[idx - 1].focus();
-        }
-      });
-    });
-  }
-
-  // Toggle manual entry
-  if (toggleManualBtn && manualBlock) {
-    toggleManualBtn.addEventListener("click", () => {
-      useManual = !useManual;
-      manualBlock.style.display = useManual ? "flex" : "none";
-      toggleManualBtn.textContent = useManual ? "Hide manual entry / إخفاء الإدخال اليدوي" : "Show manual entry / إدخال يدوي";
-      if (useManual) manualCodeInput?.focus();
-    });
-  }
-
-  // Handle form submit
-  if (form) {
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const submitBtn = form.querySelector('button[type="submit"]');
-      const originalBtnHtml = submitBtn.innerHTML;
-      
-      // Get code from either digit inputs or manual input
-      let code = "";
-      if (useManual && manualCodeInput?.value) {
-        code = manualCodeInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-      } else if (digitInputs) {
-        code = Array.from(digitInputs).map(i => i.value).join("").toUpperCase();
-      }
-      
-      if (!code || code.length !== 6) {
-        msgEl.textContent = "Enter a valid 6-character code / أدخل كود صحيح من 6 خانات";
-        return;
-      }
-
-      submitBtn.disabled = true;
-      submitBtn.innerHTML = `<div class="flex items-center gap-2"><svg class="animate-spin h-5 w-5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg> Verifying...</div>`;
-      msgEl.textContent = "";
-
-      try {
-        const { codesDb } = await import('./db.js');
-        const res = await codesDb.activate(code);
-        if (res.ok) {
-          const { installCodeLicence } = await import('./cloud-link.js');
-          installCodeLicence(res.record);
-          
-          msgEl.textContent = "";
-          msgEl.style.color = "#CCFF00";
-          msgEl.textContent = "✅ Activated! / تم التفعيل بنجاح";
-          
-          // Refresh access and close gate
-          setTimeout(() => {
-            invalidate();
-            const newAccess = getAccess(true);
-            if (canWrite(newAccess)) {
-              hideGate();
-              // Reload the app to reflect new license state
-              window.location.reload();
-            }
-          }, 800);
-        } else {
-          const errors = {
-            NOT_FOUND: 'Code not found / الكود غير موجود',
-            REVOKED: 'This code has been revoked / تم إيقاف هذا الكود',
-            ALREADY_USED: 'Code already used / الكود مستخدم من قبل',
-            CODE_BOUND_TO_OTHER: 'This code belongs to another account / الكود مخصص لحساب آخر',
-            CODE_EXPIRED: 'This code has expired / الكود منتهي الصلاحية',
-            DEVICE_LIMIT: 'Device limit reached for this code / تم الوصول لحد الأجهزة',
-            RATE_LIMITED: `Too many attempts — wait ${Math.ceil((res.secs || 60) / 60)} min / محاولات كثيرة`,
-            SUSPENDED: 'Account suspended by administrator',
-            SUB_EXPIRED: 'Your subscription has expired',
-            ACTIVATION_DISABLED: 'Code activation disabled',
-
-            NETWORK: 'No connection — check your internet / لا يوجد اتصال — افحص الشبكة',
-          };
-          if (res.error === 'LOGIN_REQUIRED') {
-            msgEl.innerHTML = `<a href="activate.html" style="color:${BRAND};text-decoration:underline">Sign in to activate your code / سجّل الدخول لتفعيل الكود</a>`;
-          } else {
-            msgEl.textContent = errors[res.error] || `Activation failed (${res.error}) / فشل التفعيل`;
-          }
-        }
-      } catch (err) {
-        console.error('[activation] error:', err);
-        msgEl.textContent = "No connection / لا اتصال";
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.innerHTML = originalBtnHtml;
-      }
-    });
-  }
-  
-  // Return a promise that resolves when gate closes (for future use)
-return new Promise((_resolve, _reject) => {
-  // Promise handlers stored for future use when gate can be closed programmatically
-  // Currently the gate is closed via user interaction or page navigation
-});
+  const btn = document.getElementById("gateRecheckBtn");
+  btn.addEventListener("click", async () => {
+    const msg = document.getElementById("gateMsg");
+    btn.disabled = true;
+    msg.textContent = "جاري التحقق… / Checking…";
+    const verdict = await fetchServerVerdict();
+    if (canWrite(getAccess(true))) { window.location.reload(); return; }
+    btn.disabled = false;
+    msg.textContent = {
+      NETWORK: "لا يوجد اتصال — افحص الإنترنت / No connection",
+      NO_IDENTITY: "سجّل الدخول أولاً حتى نعرف حسابك / Sign in first",
+      SUSPENDED: "الحساب ما زال موقوفاً / Still suspended",
+    }[verdict] || "الحساب لسه مش مفعّل — تواصل مع الإدارة / Not activated yet";
+  });
 }
 
 export function isGateOpen() {
@@ -423,8 +302,8 @@ export function showBanner(access = getAccess()) {
   el.id = BANNER_ID;
   el.setAttribute("role", "status");
   el.style.cssText = "position:fixed;left:0;right:0;bottom:var(--dp-banner-bottom,0);z-index:99990;background:#1a1408;border-top:1px solid #4a3d12;padding:11px 14px;display:flex;align-items:center;gap:12px;justify-content:center;flex-wrap:wrap;font-family:Inter,Tajawal,system-ui,sans-serif;box-shadow:0 -8px 24px rgba(0,0,0,.5)";
-  el.innerHTML = `<span style="font-size:12.5px;color:#e8d9a0">⏳ Free trial ended — read only &nbsp;<span dir="rtl" style="color:#a99a6b">انتهت الفترة المجانية — عرض فقط</span></span>
-    <a href="activate.html" style="background:${BRAND};color:#000;font-weight:800;font-size:12px;padding:8px 16px;border-radius:9px;text-decoration:none;white-space:nowrap">Enter code</a>`;
+  el.innerHTML = `<span style="font-size:12.5px;color:#e8d9a0">⏳ ${access.isTrial ? "Free trial" : "Subscription"} ended — read only &nbsp;<span dir="rtl" style="color:#a99a6b">${access.isTrial ? "انتهت الفترة المجانية" : "انتهى الاشتراك"} — عرض فقط</span></span>
+    <a href="${esc(contactLink())}" target="_blank" rel="noopener" style="background:${BRAND};color:#000;font-weight:800;font-size:12px;padding:8px 16px;border-radius:9px;text-decoration:none;white-space:nowrap">تواصل معنا / Contact us</a>`;
   document.body.appendChild(el);
   document.body.classList.add("dp-readonly");
   document.body.style.paddingBottom = "64px";
@@ -481,78 +360,79 @@ let _recheckInFlight = false;
 
 const UA_SLICE = () => String((typeof navigator !== "undefined" && navigator.userAgent) || "").slice(0, 40);
 
-function markLicense(patch) {
+// supabase-js can wait forever on its own lock after a sign-out.
+const within8s = (p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("timeout")), 8000))]);
+
+function applyVerdict(error, record) {
+  if (error && error !== "SUSPENDED") return; // REVOKED / NOT_FOUND / network — never guess
+  const suspended = error === "SUSPENDED";
   const lic = readJSON(LICENSE_KEY);
+  const user = readSession();
+  if (user && !!user.suspended !== suspended) writeSession({ ...user, suspended });
   if (!lic) return;
+  const patch = {};
+  if (!!lic.suspended !== suspended) patch.suspended = suspended;
+  if (record && record.code === lic.code) {
+    // null + 0 days is a lifetime licence; null + days is one that has not
+    // started, which must not be read as the lifetime sentinel.
+    const exp = record.expiresAt == null ? (Number(record.days) > 0 ? NaN : 0) : Number(record.expiresAt);
+    if (Number.isFinite(exp) && exp !== Number(lic.expiresAt)) Object.assign(patch, { expiresAt: exp, tier: record.tier || lic.tier });
+  }
+  if (!Object.keys(patch).length) return;
   try { localStorage.setItem(LICENSE_KEY, JSON.stringify({ ...lic, ...patch })); } catch { /* private mode */ }
 }
 
-function applyVerdict(error, record) {
-  const lic = readJSON(LICENSE_KEY);
-  if (!lic) return;
-  if (error === "SUSPENDED") {
-    if (!lic.suspended) markLicense({ suspended: true });
-    return;
-  }
-  if (error) return; // REVOKED / NOT_FOUND / RATE_LIMITED / network — never guess
-  const patch = {};
-  if (lic.suspended) patch.suspended = false;
-  // Only a positive finite expiry is safe to mirror — expiryMs() returns
-  // null for lifetime codes, and Number(null) === 0 would masquerade as
-  // the lifetime sentinel and wipe a real countdown.
-  const recExp = record ? Number(record.expiresAt) : NaN;
-  if (Number.isFinite(recExp) && recExp > 0 && recExp !== Number(lic.expiresAt)) {
-    patch.expiresAt = recExp;
-  }
-  if (Object.keys(patch).length) markLicense(patch);
-}
-
+/* Ask the server what this account may do now. Returns "OK" or the reason it
+   could not say so. Never throws and never locks anyone out on a dead network. */
 async function fetchServerVerdict() {
+  if (!navigator.onLine) return "NETWORK";
   const lic = readJSON(LICENSE_KEY);
-  const deviceId = localStorage.getItem("dp_device_id") || "";
-  if (!lic?.code || !deviceId) return;
-  const { appConfig } = await import("./config.js");
-  const base = String(appConfig.apiUrl || "").replace(/\/+$/, "");
-  if (!base || !navigator.onLine) return;
-
-  // 1) Email-session device — the /api/auth/mine path from app start.
-  let emailPathTried = false;
   try {
-    const { supabase } = await import("./supabase-client.js");
-    const { data: { session } } = await (supabase?.auth.getSession?.() ?? Promise.resolve({ data: { session: null } }));
-    const token = session?.access_token;
-    if (token) {
-      emailPathTried = true;
+    const { getDeviceId } = await import("./license.js");
+    const deviceId = getDeviceId();
+
+    // 1) Email/Google account — but only the one this device is working as: a
+    //    leftover session must not replace the gym opened with code + password.
+    const { supabase } = await import("./supabase-client.js").catch(() => ({}));
+    const { data } = (supabase && await within8s(supabase.auth.getSession())) || {};
+    const token = data?.session?.access_token;
+    if (token && readSession()?.id === data.session.user?.id) {
+      const { findLinkedCode, setJwt } = await import("./db.js");
       try {
-        const { findLinkedCode } = await import("./db.js");
         const res = await findLinkedCode(token, deviceId, UA_SLICE());
-        applyVerdict(null, res?.record || null);
+        if (res.record.code !== lic?.code) {
+          const { installCodeLicence } = await import("./cloud-link.js");
+          installCodeLicence(res.record);
+          setJwt(res.token);
+        }
+        applyVerdict(null, res.record);
+        return "OK";
       } catch (e) {
-        applyVerdict(e?.code || null, null);
+        applyVerdict(e?.code || "FAILED", null);
+        if (e?.code !== "NO_CODE") return e?.code || "FAILED";
+        // Opened by the admin without a licence code: the plan is on the account.
+        const { data: fresh } = await within8s(supabase.auth.getUser());
+        if (fresh?.user) writeSession(accountSession(fresh.user));
+        return "NO_CODE";
       }
     }
-  } catch { /* supabase-client unavailable — code-only path below still runs */ }
 
-  // 2) Code-only device — /api/auth/refresh. Same trust rules as remintJwt:
-  //    the deviceId must already be registered, so a stolen code alone
-  //    learns nothing (the server answers NOT SUSPENDED only for a bound device).
-  if (!emailPathTried) {
-    try {
-      const headers = { "Content-Type": "application/json" };
-      if (appConfig.supabaseAnonKey) headers.apikey = appConfig.supabaseAnonKey;
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 8000);
-      let res;
-      try {
-        res = await fetch(`${base}/api/auth/refresh`, {
-          method: "POST", headers,
-          body: JSON.stringify({ code: lic.code, deviceId }),
-          signal: ctrl.signal,
-        });
-      } finally { clearTimeout(t); }
-      const data = await res.json().catch(() => ({}));
-      applyVerdict(res.ok ? null : (data.error || "REQUEST_FAILED"), null);
-    } catch { /* transport failure — fail open, stay silent */ }
+    // 2) Code-only device — /api/auth/refresh answers only for a device
+    //    already registered to the code, so a stolen code alone learns nothing.
+    if (!lic?.code || isTrialSessionId(lic.code)) return "NO_IDENTITY";
+    const headers = { "Content-Type": "application/json" };
+    if (appConfig.supabaseAnonKey) headers.apikey = appConfig.supabaseAnonKey;
+    const res = await fetch(`${appConfig.apiUrl}/api/auth/refresh`, {
+      method: "POST", headers,
+      body: JSON.stringify({ code: lic.code, deviceId }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const body = await res.json().catch(() => ({}));
+    const error = res.ok ? null : body.error || "FAILED";
+    applyVerdict(error, body.record || null);
+    return error || "OK";
+  } catch {
+    return "NETWORK";
   }
 }
 
@@ -611,12 +491,9 @@ export function install({ blockOnLocked = true } = {}) {
   // keep running on a stale FULL state until the next reload.
   window.addEventListener("online", onReconnect);
 
-  if (blockOnLocked && a.state === LOCKED) {
-    showGate(a);
-    // Deliberately still wire the listeners below. A user who pastes a code in
-    // the activation tab must be able to come back to this one-locked app
-    // tab and have the gate lift, rather than needing a manual reload.
-  }
+  if (blockOnLocked && a.state === LOCKED) showGate(a);
+  // What the admin changed since the last visit applies now, not at the next sign-in.
+  if (navigator.onLine) onReconnect();
 
   // Re-check periodically: a licence can lapse while the app sits open
   // on a tablet all day, and the UI must not silently keep writing.
@@ -628,7 +505,7 @@ export function install({ blockOnLocked = true } = {}) {
     else { hideGate(); hideBanner(); }
   }, 60_000);
 
-  // Another tab activated a code → pick it up without a reload.
+  // Another tab signed in → pick it up without a reload.
   window.addEventListener("storage", (e) => {
     if (e.key === LICENSE_KEY || e.key === SESSION_KEY) {
       const cur = getAccess(true);

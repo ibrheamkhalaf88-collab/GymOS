@@ -14,7 +14,8 @@ import { i18n, currentLang } from "./i18n.js";
 import { showToast, openModal, confirmDialog, fmt, initials, escapeHtml } from "./ui.js";
 import { sanitizeName, sanitizeAmount, sanitizePhone, validatePassword, csvCell } from "./validate.js";
 import { appConfig } from "./config.js";
-import { install as installAccess, requireWrite } from "./access.js";
+import { contactLink, install as installAccess, requireWrite } from "./access.js";
+import { isTrialSessionId } from "./session.js";
 import { isNativeApp } from "./native-oauth.js";
 import { isNewer, pickApkAsset, normalizeTag } from "./version.js";
 import "./sync-status-ui.js";
@@ -299,7 +300,7 @@ import { supabase } from "./supabase-client.js";
       if (meta.gym_name && !localStorage.getItem('dp_gym_name')) {
         localStorage.setItem('dp_gym_name', meta.gym_name);
       }
-      if (!license.get()) {
+      if (!license.get() || isTrialSessionId(license.get().code)) {
         try { const { linkCloudIdentity } = await import("./cloud-link.js"); await linkCloudIdentity(supabase); } catch {}
       }
     } else {
@@ -643,12 +644,12 @@ function syncExpiryNotifications() {
   }
 }
 
-// Orphaned/trial accounts sign in without a dp_license record — synthesize one
-// from the demo session so the dashboard & profile always render.
+// An account opened without a licence code has no dp_license record — describe
+// its session instead so the dashboard & profile always render.
 function effectiveLicense() {
   const lic = license.get();
   if (lic) return { lic, left: license.daysLeft() };
-  let code = "TRIAL", owner = "", end = Date.now() + 30 * 86400000;
+  let code = "—", owner = "", end = Date.now();
   try {
     const u = JSON.parse(localStorage.getItem("dp_current_user") || "null");
     if (u) {
@@ -2651,7 +2652,8 @@ function openTrainerDetails(id) {
 }
 
 // ---- Trainers' page (trainer.html): optional, off until the owner turns it on ----
-const TRAINER_PAGE = "https://ibrheamkhalaf88-collab.github.io/GymOS/trainer.html";
+// Inside the installed app the page address is https://localhost, useless to a trainer.
+const TRAINER_PAGE = "https://digitalpulsegym.pages.dev/trainer.html";
 function trainerPortalOn() { return store.setting("trainerPortal") === true; }
 
 function setTrainerPortal(on) {
@@ -3354,9 +3356,9 @@ function viewProfile() {
             <div class="flex items-center justify-between">
               <div>
                 <p class="font-body text-sm font-medium text-on-surface uppercase tracking-wider">Current Code / <span class="font-arabic normal-case">الكود الحالي</span></p>
-                <p class="text-muted text-xs mt-1 font-headline">Enter a new code to renew or upgrade / أدخل كود جديد للتجديد أو الترقية</p>
+                <p class="text-muted text-xs mt-1 font-headline">To renew or upgrade, contact us / للتجديد أو الترقية تواصل معنا</p>
               </div>
-              <button id="changeCodeBtn" class="text-primary text-sm font-label uppercase tracking-widest hover:underline">Change / تغيير</button>
+              <a href="${escapeHtml(contactLink("مرحباً، أريد تجديد اشتراكي في Digital Pulse"))}" target="_blank" rel="noopener" class="text-primary text-sm font-label uppercase tracking-widest hover:underline">Renew / تجديد</a>
             </div>
             <div class="h-px bg-outline-variant w-full"></div>
             <div class="flex items-center justify-between">
@@ -3499,8 +3501,6 @@ function viewProfile() {
     catch { showToast("Copy failed / فشل النسخ", "err"); }
   };
   $("#checkUpdateBtn").onclick = () => enforceUpdateIfNeeded(true);
-  const changeCodeBtn = $("#changeCodeBtn");
-  if (changeCodeBtn) changeCodeBtn.onclick = openChangeCode;
   $("#hapticToggle")?.addEventListener("change", (e) =>
     localStorage.setItem("dp_haptic", e.target.checked ? "1" : "0"));
   $("#secChangePw").onclick = openChangePassword;
@@ -3631,75 +3631,6 @@ function openChangePassword() {
       msgEl.textContent = "Connection error / خطأ بالاتصال";
     }
   });
-}
-
-// ---------- Change Activation Code ----------
-function openChangeCode() {
-  const t = i18n.t;
-  const lic = license.get();
-  if (!lic || !lic.code) { showToast("No license found / لا يوجد ترخيص", "err"); return; }
-  const mod = openModal(`
-    <h3 class="font-headline font-bold uppercase tracking-tight text-lg mb-1">🔑 Change Activation Code</h3>
-    <p class="font-arabic text-muted text-sm mb-5" dir="rtl">تغيير كود التفعيل — أدخل الكود الجديد للتجديد أو الترقية</p>
-    <form id="chcodeForm" class="flex flex-col gap-3">
-      <div>
-        <label class="text-[10px] uppercase tracking-widest text-muted font-headline">New Activation Code / الكود الجديد</label>
-        <input name="code" required maxlength="6" class="dp-field mt-1 uppercase" dir="ltr" placeholder="ABC123" style="letter-spacing: 0.2em;" />
-      </div>
-      <p class="text-xs text-muted" dir="rtl">الكود يتكون من 6 أحرف/أرقام (مثال: ABC123)</p>
-      <p id="chcodeMsg" class="text-xs min-h-[1rem]" style="color:#ff3366"></p>
-      <div class="flex gap-3 pt-2">
-        <button type="button" data-close class="flex-1 py-3 rounded-xl border border-outline-variant text-muted font-bold uppercase text-sm pressable">${t.cancel}</button>
-        <button type="submit" class="flex-1 py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.save}</button>
-      </div>
-    </form>`);
-  mod.el.querySelector("[data-close]").onclick = mod.close;
-  $("#chcodeForm", mod.el).addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const msgEl = document.getElementById("chcodeMsg");
-    const newCode = fd.get("code").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    if (newCode.length !== 6) { msgEl.textContent = "Code must be 6 characters / الكود يجب أن يكون 6 أحرف"; return; }
-    try {
-      const res = await codesDbChangeCode(lic.code, newCode);
-      if (!res.ok) {
-        const errors = {
-          INVALID_CODE: "Invalid code format / صيغة الكود غير صحيحة",
-          NOT_FOUND: "Code not found / الكود غير موجود",
-          REVOKED: "Code has been revoked / الكود ملغي",
-          ALREADY_USED: "Code already used on another device / الكود مستخدم على جهاز آخر",
-          DEVICE_LIMIT: "Device limit reached / تم الوصول لحد الأجهزة",
-          LOGIN_REQUIRED: "Sign in again, then change the code / سجّل الدخول من جديد ثم غيّر الكود",
-          RATE_LIMITED: "Too many attempts — try again in 15 min / محاولات كثيرة، جرّب بعد 15 دقيقة",
-          NETWORK: "No connection / لا يوجد اتصال",
-          ACTIVATION_DISABLED: "Code activation is currently disabled — contact admin / التفعيل عبر الأكواد موقوف حالياً — تواصل مع الإدارة",
-          SUSPENDED: "Account suspended by administrator / الحساب موقوف إدارياً",
-          SUB_EXPIRED: "Your subscription has expired — please renew / انتهى اشتراكك، يرجى التجديد",
-          CODE_BOUND_TO_OTHER: "This code belongs to another account / الكود مخصص لحساب آخر",
-          CODE_ALREADY_USED: "Code already consumed / الكود مستهلك مسبقاً",
-          CODE_EXPIRED: "Code has expired / الكود منتهي الصلاحية",
-        };
-        msgEl.textContent = errors[res.error] || "Failed / فشل";
-        return;
-      }
-      if (res.record) {
-        const { installCodeLicence } = await import("./cloud-link.js");
-        installCodeLicence(res.record);
-        sessionStorage.setItem("dp_code", res.record.code);
-      }
-      mod.close();
-      showToast(res.alreadyUsed ? "Already active / مفعّل مسبقاً" : "✅ Activation code updated / تم تحديث كود التفعيل");
-      setTimeout(() => location.reload(), 500);
-    } catch {
-      msgEl.textContent = "Connection error / خطأ بالاتصال";
-    }
-  });
-}
-
-async function codesDbChangeCode(oldCode, newCode) {
-  const { codesDb } = await import("./db.js");
-  // Use the activate endpoint with the new code to switch
-  return codesDb.activate(newCode);
 }
 
 async function codesDbChange(code, cur, next) {

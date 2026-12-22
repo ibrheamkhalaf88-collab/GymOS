@@ -57,11 +57,12 @@ or any local namespace. Re-activating restores access to the same data.
 
 | # | Rule | Enforced in |
 |---|------|-------------|
-| 5 | **Single session writer.** `js/session.js` is the only module that writes `dp_current_user`. It normalises to exactly: `id, email, name, status, subscription, subStart, subEnd, subTier, loginAt` — stray fields (e.g. `passHash`) are dropped structurally. | `tests/session.test.mjs` |
+| 5 | **Single session writer.** `js/session.js` is the only module that writes `dp_current_user`. It normalises to exactly: `id, email, name, status, subscription, subStart, subEnd, subTier, loginAt` (plus `suspended` while the admin has suspended the account) — stray fields (e.g. `passHash`) are dropped structurally. | `tests/session.test.mjs` |
 | 6 | **Namespaces copy, never steal.** Migration and `store.adoptNamespace()` copy rows only into *absent* target keys; source keys are kept; a second account never inherits the device's claimed legacy data. | `tests/namespace.test.mjs` |
 | 7 | **No hard session gate on `app.html`.** A missing `dp_current_user` must not redirect to `login.html` outright — activation-code gyms would be locked out. Gate rendering goes through `computeAccess` (`js/access.js`). | `tests/access.dom.test.mjs` |
 | 8 | **`?return=` allowlist.** Redirect targets are checked against a fixed list (`app.html`, `onboarding.html`, `activate.html`, `index.html`, `login.html`, `signup.html`) in `js/login.js`, `js/signup.js`, `auth/callback.html`. | lint / review |
 | 9 | **Cloud restore: confirm, snapshot, write-only.** Admin Restore shows current-vs-file counts, its cancel button is **«لا، إلغاء»** and aborts without touching anything, the current cloud data is downloaded as a pre-restore snapshot first, and the endpoint contains **no delete verb** — restore only writes. | `tests/admin-backup.test.mjs` |
+| 11 | **Only the admin opens an account.** No screen or public endpoint may grant access by itself: no code box, no self-service trial, and signing up creates a closed account. The admin sets a plan (or assigns a code) and the customer's app picks it up at sign-in or on «تحقّق الآن». | `tests/activation-contract.test.mjs`, `tests/api-behaviour.test.mjs` |
 | 10 | **Sync stays with its owner.** `cloudAllowed()` allows pushing only when the session matches the licence (email, `user:<uuid>`, or the session id being the code itself). A code session with a phone-number owner must still sync. | `tests/namespace.test.mjs` |
 
 ---

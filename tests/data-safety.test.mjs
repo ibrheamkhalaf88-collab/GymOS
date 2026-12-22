@@ -1,5 +1,5 @@
 // Behavioural tests for the paths that used to lose or mix gym data:
-// activation identity, code sessions, sync races and backup restore.
+// activation, code sessions, sync races and backup restore.
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -41,31 +41,37 @@ beforeEach(() => {
 const record = (code, extra = {}) => ({ code, tier: "standard", owner: "", days: 30, expiresAt: Date.now() + 30 * DAY, ...extra });
 const names = () => store.all("members").map((m) => m.name).sort();
 
-// ---------- Activation ----------
-test("activation without any identity asks for a login and sends nothing", async () => {
-  const res = await db.codesDb.activate("ABC-234");
-  assert.equal(res.ok, false);
-  assert.equal(res.error, "LOGIN_REQUIRED");
-  assert.equal(requests.length, 0, "a certain 401 would count toward the IP lockout");
+// ---------- Only the admin opens an account ----------
+const ended = () => localStorage.setItem("dp_license", JSON.stringify(record("OLD234", { expiresAt: Date.now() - DAY })));
+
+test("a trial this device gave itself opens nothing, and suspension beats any licence", () => {
+  const live = { subscription: "active", subEnd: Date.now() + DAY };
+  const tri = { code: "TRI-XYZ", tier: "trial", expiresAt: Date.now() + 20 * DAY };
+  assert.equal(access.computeAccess({ lic: tri }).state, "readonly");
+  assert.equal(access.computeAccess({ lic: tri, user: { id: "TRI-XYZ", subscription: "trial", subEnd: live.subEnd } }).state, "readonly");
+  assert.equal(access.computeAccess({ lic: tri, user: { id: "u1", ...live } }).state, "full");
+  assert.equal(access.computeAccess({ lic: record("PAY234"), user: { id: "u1", ...live, suspended: true } }).reason, "suspended");
+  assert.equal(access.computeAccess({ user: session.accountSession({ id: "new", email: "n@b.test" }) }).state, "locked");
 });
 
-test("activation sends the device's identity and a real device id", async () => {
-  localStorage.setItem("dp_jwt", "code-token");
-  handler = () => ({ body: { ok: true, record: record("NEW234"), token: "t2" } });
-  const res = await db.codesDb.activate("NEW-234");
-  assert.equal(res.ok, true);
-  const req = requests.find((r) => r.path === "/api/auth/activate");
-  assert.equal(req.auth, "Bearer code-token");
-  assert.ok(req.body.deviceId, "the server rejects an empty deviceId");
-});
-
-test("activation errors reach the screen under the names it knows", async () => {
-  localStorage.setItem("dp_jwt", "code-token");
-  for (const [server, shown] of [["CODE_NOT_FOUND", "NOT_FOUND"], ["CODE_ALREADY_USED", "ALREADY_USED"],
-    ["CODE_REVOKED", "REVOKED"], ["SUSPENDED", "SUSPENDED"], ["DEVICE_LIMIT", "DEVICE_LIMIT"]]) {
-    handler = () => ({ status: 403, body: { error: server } });
-    assert.equal((await db.codesDb.activate("NEW-234")).error, shown);
-  }
+test("'check again' opens the app once the admin renewed, and not before", async () => {
+  const press = async () => {
+    access.invalidate(); access.hideGate(); access.showGate();
+    document.getElementById("gateRecheckBtn").click();
+    for (let i = 0; i < 50 && document.getElementById("gateMsg").textContent.includes("Checking"); i++) await new Promise((r) => setTimeout(r, 10));
+  };
+  ended();
+  handler = () => ({ body: { ok: true, record: record("OLD234", { days: 0, expiresAt: Date.now() - DAY }), token: "t" } });
+  await press();
+  assert.equal(access.getAccess(true).state, "readonly");
+  assert.match(document.getElementById("gateMsg").textContent, /Not activated yet/);
+  handler = () => ({ status: 403, body: { error: "SUSPENDED" } });
+  await press();
+  assert.equal(access.getAccess(true).reason, "suspended");
+  handler = () => ({ body: { ok: true, record: record("OLD234", { tier: "lifetime", days: 0, expiresAt: null }), token: "t" } });
+  await press();
+  assert.equal(access.getAccess(true).reason, "lifetime");
+  access.hideGate();
 });
 
 // ---------- One namespace per gym ----------
@@ -113,7 +119,7 @@ test("a local trial never replaces a signed-in account", () => {
 
 test("a paid code takes over the device trial together with its rows", () => {
   link.installCodeLicence({ code: "TRI-XYZ", tier: "trial", days: 30, data_enabled: false });
-  store.insert("members", { name: "Trial member" });
+  localStorage.setItem("dp_TRI-XYZ_members", JSON.stringify([{ id: "t1", name: "Trial member", updatedAt: 5 }]));
   link.installCodeLicence(record("PAY234"));
   assert.equal(session.readSession().id, "PAY234");
   assert.deepEqual(names(), ["Trial member"]);

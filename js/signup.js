@@ -1,5 +1,5 @@
 // ============================================================
-// signup.js — Sign-up logic with 30-day free trial
+// signup.js — Sign-up logic (the admin activates new accounts)
 // ============================================================
 import { supabase } from './supabase-client.js';
 
@@ -143,9 +143,18 @@ document.getElementById('verifyOtpBtn').addEventListener('click', async () => {
     const res = await fetch(`${appConfig.apiUrl}/api/auth/verify-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: pendingEmail, code, deviceId: getDeviceId() }),
+      body: JSON.stringify({ email: pendingEmail, code, name: $('#name').value.trim(), deviceId: getDeviceId() }),
     });
     const data = await res.json();
+    if (data.error === 'PENDING_ACTIVATION') {
+      // The account exists; the app shows how to reach the admin to open it.
+      store.ensureCodeSession();
+      writeSession(data.user);
+      if (data.tokenHash) await supabase.auth.verifyOtp({ token_hash: data.tokenHash, type: 'magiclink' }).catch(() => {});
+      setMsg('✓ تم إنشاء حسابك — تواصل مع الإدارة لتفعيله / Account created', '#CCFF00');
+      setTimeout(() => { window.location.href = 'app.html'; }, 1200);
+      return;
+    }
     if (!res.ok) throw Object.assign(new Error(data.message || data.error || 'Verification failed'), { code: data.error });
 
     const { setJwt } = await import('./db.js');
