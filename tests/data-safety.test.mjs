@@ -223,3 +223,15 @@ test("a frozen member keeps its days after the old end date passes", async () =>
   assert.ok(Math.abs(paidUntil(m) - (Date.now() + 12 * DAY)) < 1000);
   assert.equal(memberStatus({ ...m, status: "active" }), "expired");
 });
+
+// ---------- Men / women sections ----------
+test("sections: counts follow the chosen section, and members not sorted yet are never lost", async () => {
+  const { inSection } = await import("../js/store.js");
+  link.installCodeLicence(record("AAA333"), { login: true });
+  const add = (name, o) => store.insert("members", { name, status: "active", expiresAt: Date.now() + 5 * DAY, ...o });
+  add("Ali", { gender: "male" }); add("Sara", { gender: "female" }); add("Old");
+  const active = (s) => store.stats(s).activeMembers;
+  assert.deepEqual([active(), active("male"), active("female"), active("none")], [3, 1, 1, 1]);
+  assert.equal(inSection({}, "male"), false);
+  assert.equal(inSection({ gender: "x" }, "none"), true, "an unknown value still shows up somewhere");
+});

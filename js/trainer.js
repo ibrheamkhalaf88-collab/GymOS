@@ -5,7 +5,7 @@
 // ============================================================
 
 import { appConfig } from "./config.js";
-import { PLANS, uid } from "./store.js";
+import { PLANS, SECTIONS, uid } from "./store.js";
 import { escapeHtml, fmt, showToast } from "./ui.js";
 
 // The link's token stays in the address, so a home-screen shortcut keeps it.
@@ -150,6 +150,9 @@ function openForm() {
         <div><label class="${label}" for="paid">دفع كاش ($)</label><input id="paid" name="paidAmount" type="number" min="0" step="any" value="${price(PLANS[0].key)}" required dir="ltr" class="dp-field mt-1" /></div>
         <div><label class="${label}" for="due">باقي عليه ($)</label><input id="due" name="dueAmount" type="number" min="0" step="any" value="0" required dir="ltr" class="dp-field mt-1" /></div>
       </div>
+      ${view.split ? `<div><label class="${label}" for="gender">القسم</label><select id="gender" name="gender" required class="dp-field mt-1">
+        <option value="">اختر القسم</option>
+        ${Object.entries(SECTIONS).map(([k, n]) => `<option value="${k}" ${k === view.section ? "selected" : ""}>${n}</option>`).join("")}</select></div>` : ""}
       <div class="flex gap-3">
         <button type="button" id="cancel" class="btn-secondary flex-1">رجوع</button>
         <button type="submit" class="btn-primary flex-1">تسجيل</button>
@@ -169,6 +172,7 @@ function openForm() {
     save(QUEUE_KEY, [...load(QUEUE_KEY, []), {
       id: uid("m"), at: Date.now(), name, phone: String(fd.get("phone")).trim(), plan: fd.get("plan"), days: Number(fd.get("days")),
       paidAmount: Number(fd.get("paidAmount")), dueAmount: Number(fd.get("dueAmount")),
+      ...(fd.get("gender") ? { gender: fd.get("gender") } : {}),
     }]);
     close();
     await refresh();

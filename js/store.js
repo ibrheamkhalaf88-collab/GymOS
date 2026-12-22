@@ -519,6 +519,12 @@ export function sortMembers(list = []) {
     .sort((a, b) => (b.joinDate || b.createdAt || 0) - (a.joinDate || a.createdAt || 0));
 }
 
+// ---------- Men / women sections (optional, `splitGender` setting) ----------
+export const SECTIONS = { male: "شباب", female: "بنات" };
+/** Does a row belong to the chosen section? "" = everyone, "none" = not sorted yet. */
+export const inSection = (row, section) =>
+  !section || (section === "none" ? !SECTIONS[row.gender] : row.gender === section);
+
 // ---------- Lazy loader for SheetJS (xlsx) ----------
 // vendor/xlsx.full.min.js is ~930 KB, so it is injected on the first export /
 // import instead of being loaded (and parsed) on every page view. Mirrors the
@@ -938,8 +944,10 @@ export const store = {
   getAuditLog: getAuditLog,
 
   // ---------- Derived stats ----------
-  stats() {
-    const members = this.all("members");
+  /** `section` narrows the member counts; money, devices and check-ins (a daily
+   *  total, without names) are the whole gym's. */
+  stats(section = "") {
+    const members = this.all("members").filter((m) => inSection(m, section));
     const devices = this.all("devices");
     const ledger = this.all("ledger");
     const checkins = this.all("checkins");

@@ -354,3 +354,16 @@ test("fixed bills and shared settings reach the gym's other devices", async () =
   const r = await call("GET", "/api/gym", null, tok("AAAAAA", "d3"));
   assert.deepEqual([r.body.data.bills.length, r.body.data.settings[0].value.pro], [1, 60]);
 });
+
+test("trainers' page: men's and women's sections — asked for only when split, and junk is not stored", async () => {
+  db.tables.codes = [codeRow()]; db.tables.gyms = [trainerGym()];
+  const t = await trainerLink();
+  assert.equal((await call("GET", "/api/trainer/me", null, t)).body.split, false);
+  db.tables.gyms[0].data.settings.push({ id: "splitGender", value: true, updatedAt: 1 });
+  assert.equal((await call("GET", "/api/trainer/me", null, t)).body.split, true);
+  await call("POST", "/api/trainer/members", signup({ gender: "female" }), t);
+  await call("POST", "/api/trainer/members", signup({ id: "m_bbbbbbbbbbbbbbbb", name: "Odd", gender: "<b>" }), t);
+  const by = (n) => db.tables.gyms[0].data.members.find((m) => m.name === n);
+  assert.equal(by("New").gender, "female");
+  assert.equal("gender" in by("Odd"), false);
+});

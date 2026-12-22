@@ -603,6 +603,7 @@ async function saveGymData(code: unknown, deviceId: string, incoming: any): Prom
 // route takes it for the owner. It stops working when the owner turns the page
 // off, renews the trainer's link (portalKey) or deletes the trainer.
 const TRAINER_PLANS = ["half", "regular", "pro"];
+const GENDERS = ["male", "female"];
 const gymSetting = (data: any, id: string) => (data?.settings || []).find((s: any) => s?.id === id)?.value;
 const isTrainer = (t: any, id: unknown) => !!t && t.id === id && typeof t.portalKey === "string" && t.portalKey.length >= 16;
 
@@ -632,6 +633,8 @@ function trainerView(data: any, trainer: any) {
     gym: String(gymSetting(data, "gymName") || ""),
     trainer: trainer.name,
     prices: gymSetting(data, "prices") || {},
+    split: gymSetting(data, "splitGender") === true, // the form asks for the member's section
+    section: GENDERS.includes(trainer.gender) ? trainer.gender : "",
     ended: own.filter((m: any) => m.status !== "frozen" && m.expiresAt < now).sort((a: any, b: any) => b.expiresAt - a.expiresAt).map(pick),
     frozen: own.filter((m: any) => m.status === "frozen").map(pick),
     registeredTotal: own.length,
@@ -1572,6 +1575,7 @@ async function handler(req: Request): Promise<Response> {
         id, name, phone, tag: "", plan: body.plan, paidAmount: paid, dueAmount: due, photo: "", status: "active",
         joinDate: start, expiresAt: start + days * 86400000, checkins: 0,
         trainerId: t.trainer.id, addedBy: "trainer", createdAt: start, updatedAt: now,
+        ...(GENDERS.includes(body?.gender) ? { gender: body.gender } : {}),
       };
       const ledger = paid > 0 ? [{
         id: `l_${id.slice(2)}`, type: "revenue", amount: paid, description: `Membership: ${name}`, category: "subscriptions",

@@ -13,6 +13,7 @@ export const CATEGORIES = {
   revenue: {
     subscriptions: ["Subscriptions", "اشتراكات"],
     pos: ["Sales", "بيع منتجات"],
+    fridge: ["Drinks & fridge", "مشاريب وثلاجة"],
     training: ["Private training", "تدريب خاص"],
     "other-income": ["Other income", "دخل آخر"],
   },
@@ -22,6 +23,7 @@ export const CATEGORIES = {
     maintenance: ["Maintenance", "صيانة"],
     equipment: ["Equipment", "أجهزة ومعدات"],
     supplies: ["Supplies", "مشتريات ومستلزمات"],
+    "fridge-stock": ["Fridge stock", "بضاعة الثلاجة"],
     marketing: ["Marketing", "دعاية وإعلان"],
     taxes: ["Taxes & fees", "ضرائب ورسوم"],
     "other-expense": ["Other expense", "مصروف آخر"],
@@ -48,6 +50,14 @@ export function totals(rows) {
   return { revenue, expenses, net: revenue - expenses };
 }
 
+/** The fridge's own account: drinks sold minus the stock bought for it. */
+export function fridgeAccount(rows, now = Date.now()) {
+  const today = new Date(now).setHours(0, 0, 0, 0);
+  const sales = rows.filter((l) => l.type === "revenue" && l.category === "fridge");
+  const sold = sum(sales), stock = sum(rows.filter((l) => l.type === "expense" && l.category === "fridge-stock"));
+  return { sold, today: sum(sales.filter((l) => l.date >= today)), stock, profit: sold - stock };
+}
+
 function groupBy(rows, key) {
   const out = new Map();
   rows.forEach((l) => out.set(l[key] || "", (out.get(l[key] || "") || 0) + num(l.amount)));
@@ -69,6 +79,61 @@ export function monthSummary(ledger, offset = 0, now = Date.now()) {
     expenseBy: groupBy(rows.filter((l) => l.type === "expense"), "category"),
     // Money in minus money out, per way of paying.
     methodBy: groupBy(rows.map((l) => ({ ...l, amount: l.type === "expense" ? -num(l.amount) : num(l.amount) })), "method"),
+  };
+}
+
+export const PERIODS = { day: "يوم", week: "أسبوع", month: "شهر", quarter: "3 شهور", year: "سنة", custom: "من – إلى" };
+
+/** The calendar period `offset` steps from the current one. The week starts on
+ *  Saturday. `custom` takes two days (first and last instants are filled in). */
+export function periodBounds(kind, offset = 0, now = Date.now(), from = now, to = now) {
+  const start = new Date(kind === "custom" ? Math.min(from, to) : now); start.setHours(0, 0, 0, 0);
+  const end = new Date(kind === "custom" ? Math.max(from, to) : start); end.setHours(0, 0, 0, 0);
+  if (kind === "custom") { end.setDate(end.getDate() + 1); return { start: start.getTime(), end: end.getTime() }; }
+  if (kind === "day" || kind === "week") {
+    const days = kind === "week" ? 7 : 1;
+    start.setDate(start.getDate() - (days === 7 ? (start.getDay() + 1) % 7 : 0) + offset * days);
+    end.setTime(start.getTime()); end.setDate(start.getDate() + days);
+  } else {
+    const months = { month: 1, quarter: 3, year: 12 }[kind];
+    start.setDate(1);
+    start.setMonth(Math.floor(start.getMonth() / months) * months + offset * months);
+    end.setTime(start.getTime()); end.setMonth(start.getMonth() + months);
+  }
+  return { start: start.getTime(), end: end.getTime() };
+}
+
+/** The line of the statement a row belongs to: its category, with the
+ *  subscriptions told apart into new members, renewals and settled debts. */
+export function sourceOf(l) {
+  if (l.category !== "subscriptions") return l.category || "";
+  if (l.debt) return "debt";
+  return /^Renewal:/.test(l.description || "") ? "renewal" : /^Membership:/.test(l.description || "") ? "new" : "subscriptions";
+}
+
+/** The whole financial statement of a period. `previous` covers the period
+ *  before it; while the period is still running, only as many days of it. */
+export function statement(ledger, { start, end }, previous, now = Date.now(), keyOf = sourceOf) {
+  const prevEnd = now >= start && now < end ? Math.min(previous.end, previous.start + (now - start)) : previous.end;
+  const rows = ledger.filter((l) => l.date >= start && l.date < end).sort((a, b) => b.date - a.date);
+  const before = ledger.filter((l) => l.date >= previous.start && l.date < prevEnd);
+  const lines = (type) => {
+    const out = new Map();
+    const line = (l) => {
+      const key = keyOf(l) || "";
+      if (!out.has(key)) out.set(key, { key, amount: 0, before: 0, rows: [] });
+      return out.get(key);
+    };
+    rows.filter((l) => l.type === type).forEach((l) => { const x = line(l); x.amount += num(l.amount); x.rows.push(l); });
+    before.filter((l) => l.type === type).forEach((l) => { line(l).before += num(l.amount); });
+    return [...out.values()].sort((a, b) => b.amount - a.amount || b.before - a.before);
+  };
+  const t = totals(rows);
+  const opening = totals(ledger.filter((l) => l.date < start)).net;
+  return {
+    rows, ...t, previous: totals(before), revenueLines: lines("revenue"), expenseLines: lines("expense"),
+    margin: t.revenue > 0 ? Math.round((t.net / t.revenue) * 100) : null,
+    opening, closing: opening + t.net,
   };
 }
 

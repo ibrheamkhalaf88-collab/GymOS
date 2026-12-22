@@ -1,7 +1,7 @@
 // The sums on the money page and in the trainers' files.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { monthSummary, monthlyHistory, unpaidBills, salaryOwed, debtors, trainerStats, changePct } from "../js/finance.js";
+import { monthSummary, monthlyHistory, unpaidBills, salaryOwed, debtors, trainerStats, changePct, periodBounds, statement, fridgeAccount } from "../js/finance.js";
 
 const at = (y, m, d) => new Date(y, m - 1, d, 12).getTime();
 const NOW = at(2026, 12, 20);
@@ -55,4 +55,38 @@ test("debtors are listed largest first; trainers are credited with their own mem
   ];
   const s = trainerStats("t1", members, ledger, NOW);
   assert.deepEqual([s.month, s.total, s.revenueMonth, s.revenueTotal], [1, 2, 300, 500]);
+});
+
+test("periods follow the calendar and can be stepped back", () => {
+  const p = (...a) => { const { start, end } = periodBounds(...a); return [start, end - 1].map((t) => new Date(t).toLocaleDateString("en-CA")); };
+  assert.deepEqual(p("day", -1, NOW), ["2026-12-19", "2026-12-19"]);
+  assert.deepEqual(p("week", 0, NOW), ["2026-12-19", "2026-12-25"], "Saturday to Friday");
+  assert.deepEqual(p("quarter", -1, NOW), ["2026-07-01", "2026-09-30"]);
+  assert.deepEqual(p("month", -10, at(2026, 12, 31)), ["2026-02-01", "2026-02-28"]);
+  assert.deepEqual(p("year", 0, NOW), ["2026-01-01", "2026-12-31"]);
+  assert.deepEqual(p("custom", 0, NOW, at(2026, 5, 9), at(2026, 5, 2)), ["2026-05-02", "2026-05-09"]);
+});
+
+test("statement: every line adds up, subscriptions are told apart, and the balance carries over", () => {
+  const sub = (amount, m, d, o) => row("revenue", amount, at(2026, m, d), { category: "subscriptions", method: "cash", ...o });
+  const all = [
+    sub(100, 12, 2, { description: "Membership: A" }), sub(60, 12, 3, { description: "Renewal: B" }), sub(20, 12, 4, { debt: true }),
+    row("expense", 50, at(2026, 12, 5), { category: "rent" }),
+    sub(30, 11, 3, { description: "Renewal: B" }), sub(500, 11, 28, { description: "Membership: C" }),
+  ];
+  const s = statement(all, periodBounds("month", 0, NOW), periodBounds("month", -1, NOW), NOW);
+  assert.deepEqual(s.revenueLines.map((x) => [x.key, x.amount, x.before]), [["new", 100, 0], ["renewal", 60, 30], ["debt", 20, 0]]);
+  assert.deepEqual([s.revenue, s.expenses, s.net, s.margin], [180, 50, 130, 72]);
+  assert.equal(s.previous.revenue, 30, "a running month is compared with the same days, not the whole month before");
+  assert.deepEqual([s.opening, s.closing], [530, 660]);
+  const byMethod = statement(all, periodBounds("month", 0, NOW), periodBounds("month", -1, NOW), NOW, (l) => l.method);
+  assert.deepEqual(byMethod.revenueLines.map((x) => [x.key, x.amount]), [["cash", 180]]);
+});
+
+test("the fridge has its own account: sales, today's sales, stock and profit", () => {
+  const rows = [
+    row("revenue", 12, at(2026, 12, 20), { category: "fridge" }), row("revenue", 8, at(2026, 12, 3), { category: "fridge" }),
+    row("expense", 15, at(2026, 12, 2), { category: "fridge-stock" }), ...ledger,
+  ];
+  assert.deepEqual(fridgeAccount(rows, NOW), { sold: 20, today: 12, stock: 15, profit: 5 });
 });
