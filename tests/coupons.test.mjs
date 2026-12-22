@@ -44,22 +44,15 @@ test('coupon kinds offered by the admin UI match those the API accepts', () => {
   );
 });
 
-test('client and server map each day-based kind to the same tier and days', () => {
-  // Server side.
+test('the server maps each day-based kind to its tier and days', () => {
   const tier = api.match(/function couponTier\([\s\S]*?\n\}/)[0];
   const days = api.match(/function couponDays\([\s\S]*?\n\}/)[0];
-  // Client side — lives in js/admin-panel.js since the panel overhaul.
-  // couponDaysOf(k, v) takes the coupon's value for the days_custom kind.
-  const clientTier = adminPanelSrc.match(/function couponTierOf\(k\) \{[^}]*\}/)[0];
-  const clientDays = adminPanelSrc.match(/function couponDaysOf\(k(?:, v)?\) \{[^}]*\}/)[0];
   for (const kind of ['days_14', 'days_30', 'days_365', 'days_custom']) {
-    assert.ok(tier.includes(kind) && clientTier.includes(kind), `${kind} missing from a tier map`);
-    assert.ok(days.includes(kind) && clientDays.includes(kind), `${kind} missing from a days map`);
+    assert.ok(tier.includes(kind), `${kind} missing from the tier map`);
+    assert.ok(days.includes(kind), `${kind} missing from the days map`);
   }
-  // The three plans must resolve to the same numbers on both sides.
   for (const [kind, n] of [['days_14', 14], ['days_30', 30], ['days_365', 365]]) {
     assert.ok(days.includes(String(n)), `server couponDays lost ${kind} -> ${n}`);
-    assert.ok(clientDays.includes(String(n)), `admin.html couponDaysOf lost ${kind} -> ${n}`);
   }
 });
 
@@ -69,7 +62,7 @@ test('applying a coupon does not burn it; only redeem consumes it', () => {
   assert.ok(apply.includes('apiPeekCoupon'), 'apply must peek, not redeem');
   assert.ok(!apply.includes('apiRedeemCoupon'), 'apply must not consume the coupon');
   // And the save path is the only thing that claims it.
-  const submit = adminPanelSrc.match(/elements\.userForm\.addEventListener\('submit'[\s\S]*?\n\}\);/)[0];
+  const submit = adminPanelSrc.match(/async function saveEditedUser\([\s\S]*?\n\}/)[0];
   assert.ok(submit.includes('apiRedeemCoupon'), 'saving the subscription must claim the coupon');
   assert.ok(submit.includes('apiReleaseCoupon'), 'a failed save must release the claim');
 });

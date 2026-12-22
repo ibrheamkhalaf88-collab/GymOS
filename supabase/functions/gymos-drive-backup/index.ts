@@ -47,16 +47,17 @@ function authUser(req: Request): { userId: string; code: string } | null {
 // not be able to copy gym data to Drive. Semantics match expiryMs(): a code
 // with days<=0 (lifetime) or no used_at never expires.
 async function codeState(code: string): Promise<{ revoked: boolean; expired: boolean; dataEnabled: boolean }> {
-  const { data: rec } = await sb
+  const { data: rec, error } = await sb
     .from("codes")
-    .select("revoked, days, used_at, data_enabled")
+    .select("revoked, days, used_at, data_enabled, account_suspended")
     .eq("code", code)
     .maybeSingle();
+  if (error) throw error;
   if (!rec) return { revoked: true, expired: false, dataEnabled: false };
   const days = Number(rec.days) || 0;
   const end = days > 0 && rec.used_at ? Date.parse(rec.used_at) + days * 86400000 : null;
   return {
-    revoked: !!rec.revoked,
+    revoked: !!rec.revoked || rec.account_suspended === true,
     expired: end !== null && end <= Date.now(),
     dataEnabled: rec.data_enabled !== false,
   };
@@ -138,7 +139,10 @@ async function storeTokens(code: string, tokens: any) {
 // ---- Backup logic ----
 async function createBackup(code: string) {
   // Fetch gym data
-  const { data: gymRows } = await sb.from("gyms").select("*").eq("code", code);
+  const { data: gymRows, error } = await sb.from("gyms").select("*").eq("code", code);
+  // An empty file reported as a good backup is worse than a failed one, and ten
+  // of them would push the real backups out of the "keep the last 10" window.
+  if (error) throw error;
   const { data: codeRow } = await sb.from("codes").select("*").eq("code", code).maybeSingle();
 
   const dump = {
@@ -337,8 +341,8 @@ async function handler(req: Request): Promise<Response> {
     // POST /scheduled - Called by cron (pg_cron or GitHub Action)
     if (req.method === "POST" && path === "/scheduled") {
       // Verify this is a legitimate cron call (shared secret)
-      const cronSecret = req.headers.get("x-cron-secret");
-      if (cronSecret !== Deno.env.get("CRON_SECRET")) {
+      const expected = Deno.env.get("CRON_SECRET");
+      if (!expected || req.headers.get("x-cron-secret") !== expected) {
         return json({ error: "FORBIDDEN" }, 403, origin);
       }
 
@@ -353,16 +357,17 @@ async function handler(req: Request): Promise<Response> {
       for (const t of tokens) {
         // Skip revoked / expired / data-disabled codes instead of copying
         // their gym data (mirrors the per-request codeFlags gate in gymos-api).
-        const st = await codeState(t.code);
-        if (st.revoked || st.expired || !st.dataEnabled) { skipped++; continue; }
-
-        const accessToken = await getValidAccessToken(t.code);
-        if (!accessToken) { failed++; continue; }
-
         try {
+          const st = await codeState(t.code);
+          if (st.revoked || st.expired || !st.dataEnabled) { skipped++; continue; }
+
+          const accessToken = await getValidAccessToken(t.code);
+          if (!accessToken) { failed++; continue; }
+
           const blob = await createBackup(t.code);
           await uploadToDrive(accessToken, t.code, blob);
           await cleanupOldBackups(accessToken, t.code);
+          await sb.from("drive_tokens").update({ last_backup_at: new Date().toISOString() }).eq("code", t.code);
           processed++;
         } catch (e) {
           console.error(`[drive-backup] failed for ${t.code}:`, e);

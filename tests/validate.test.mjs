@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   sanitizeCode, sanitizeName, sanitizePhone, sanitizeAmount,
-  clampDays, sanitizeText, validatePassword,
+  clampDays, sanitizeText, validatePassword, csvCell,
   loginLockRemaining, recordFailedAttempt, resetAttempts,
 } from "../js/validate.js";
 
@@ -69,4 +69,12 @@ test("login lockout engages after max attempts and resets", () => {
   assert.ok(loginLockRemaining("t1") > 0);
   resetAttempts("t1");
   assert.equal(loginLockRemaining("t1"), 0);
+});
+
+test("csvCell quotes cells and never lets a name run as a formula", () => {
+  assert.equal(csvCell('a "b", c'), '"a ""b"", c"');
+  assert.equal(csvCell("=HYPERLINK(1)"), `"'=HYPERLINK(1)"`);
+  assert.equal(csvCell("@cmd"), `"'@cmd"`);
+  assert.equal(csvCell("+972 568-802"), '"+972 568-802"', "phones stay as they are");
+  assert.equal(csvCell(-5), '"-5"');
 });

@@ -6,12 +6,14 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.util.Log;
 
+import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 
@@ -19,6 +21,7 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.File;
@@ -56,6 +59,12 @@ import java.net.URL;
  *   - "install unknown apps" allowed for this package (we send the user to that
  *     screen when it is missing)
  *
+ * Hands-off updates: prepareUpdate() downloads in the background while the app
+ * is in use, and installSilently() installs once the user leaves the app.
+ * Android 12+ allows that without a dialog for an app updating itself, given
+ * UPDATE_PACKAGES_WITHOUT_USER_ACTION and the one-time "install unknown apps"
+ * grant. Everywhere else the web layer shows an "install" button instead.
+ *
  * The APK is downloaded into the app-specific external files dir, which needs
  * no storage permission on any supported API level.
  */
@@ -66,10 +75,11 @@ public class AutoUpdaterPlugin extends Plugin {
     private static final String INSTALL_RESULT_ACTION = "com.digitalpulse.gym.INSTALL_RESULT";
     private static final String APK_FILE_NAME = "digital-pulse-update.apk";
 
-    private static final int OPEN_SETTINGS_REQUEST = 1001;
+    private static final String REFUSED_KEY = "silent_refused_version";
 
     private PluginCall pendingInstallCall;
     private BroadcastReceiver installResultReceiver;
+    private boolean silentInstall;
 
     // ---------------------------------------------------------------- methods
 
@@ -86,13 +96,16 @@ public class AutoUpdaterPlugin extends Plugin {
     public void openInstallSettings(PluginCall call) {
         Intent intent = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
         intent.setData(Uri.parse("package:" + getContext().getPackageName()));
-        pendingInstallCall = call;
         try {
-            startActivityForResult(call, intent, OPEN_SETTINGS_REQUEST);
+            startActivityForResult(call, intent, "installSettingsClosed");
         } catch (Exception e) {
-            pendingInstallCall = null;
             call.reject("Cannot open install settings: " + e.getMessage());
         }
+    }
+
+    @ActivityCallback
+    private void installSettingsClosed(PluginCall call, ActivityResult result) {
+        if (call != null) checkInstallPermission(call);
     }
 
     /** Downloads the APK at `url` and asks the platform to install it. */
@@ -108,13 +121,139 @@ public class AutoUpdaterPlugin extends Plugin {
             return;
         }
 
+        silentInstall = false;
         pendingInstallCall = call;
-        getBridge().execute(() -> downloadApk(url.trim()));
+        getBridge().execute(() -> {
+            File apk = downloadApk(url.trim());
+            if (apk != null) installApk(apk);
+        });
+    }
+
+    /** Downloads the APK at `url` without installing it. Resolves like preparedUpdate(). */
+    @PluginMethod
+    public void prepareUpdate(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("url is required");
+            return;
+        }
+        if (pendingInstallCall != null) {
+            call.reject("An update is already in progress");
+            return;
+        }
+        PackageInfo ready = preparedApk();
+        String wanted = call.getString("version");
+        if (ready != null && ready.versionName != null && ready.versionName.equals(wanted)) {
+            call.resolve(preparedStatus());
+            return;
+        }
+        pendingInstallCall = call;
+        getBridge().execute(() -> {
+            if (downloadApk(url.trim()) == null) return; // fail() already rejected
+            pendingInstallCall = null;
+            if (preparedApk() == null) call.reject("The downloaded file is not a newer version of this app");
+            else call.resolve(preparedStatus());
+        });
+    }
+
+    /** The downloaded update that is waiting: { version, silent }, or {} when there is none. */
+    @PluginMethod
+    public void preparedUpdate(PluginCall call) {
+        call.resolve(preparedStatus());
+    }
+
+    /** Installs the waiting update now; Android shows its own confirmation when it wants one. */
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        if (!canInstallPackages()) {
+            call.reject("Install permission not granted");
+            return;
+        }
+        if (preparedApk() == null) {
+            call.reject("No update is ready");
+            return;
+        }
+        silentInstall = false;
+        pendingInstallCall = call;
+        getBridge().execute(() -> {
+            try {
+                installApk(apkFile());
+            } catch (IOException e) {
+                fail(e.getMessage());
+            }
+        });
+    }
+
+    /** Installs the waiting update without a dialog. Called as the app goes to the background. */
+    @PluginMethod
+    public void installSilently(PluginCall call) {
+        if (pendingInstallCall == null && !silentInstall && canInstallSilently()) {
+            silentInstall = true;
+            getBridge().execute(() -> {
+                try {
+                    installWithSession(apkFile());
+                } catch (Exception e) {
+                    Log.w(TAG, "silent install failed", e);
+                    refuseSilent();
+                }
+            });
+        }
+        call.resolve();
+    }
+
+    private JSObject preparedStatus() {
+        JSObject result = new JSObject();
+        PackageInfo info = preparedApk();
+        if (info != null) {
+            result.put("version", info.versionName);
+            result.put("silent", canInstallSilently());
+        }
+        return result;
+    }
+
+    /** The waiting APK's package info, or null unless it is a newer build of this very app. */
+    private PackageInfo preparedApk() {
+        try {
+            File file = apkFile();
+            if (!file.exists()) return null;
+            android.content.pm.PackageManager pm = getContext().getPackageManager();
+            PackageInfo info = pm.getPackageArchiveInfo(file.getAbsolutePath(), 0);
+            PackageInfo own = pm.getPackageInfo(getContext().getPackageName(), 0);
+            if (info == null || !own.packageName.equals(info.packageName)
+                    || info.versionCode <= own.versionCode) {
+                return null;
+            }
+            return info;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean canInstallSilently() {
+        PackageInfo info = preparedApk();
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && canInstallPackages()
+                && info != null
+                && info.versionCode != prefs().getInt(REFUSED_KEY, 0);
+    }
+
+    /** The system wanted a dialog after all: stop trying for this version, show the button. */
+    private void refuseSilent() {
+        silentInstall = false;
+        PackageInfo info = preparedApk();
+        if (info != null) prefs().edit().putInt(REFUSED_KEY, info.versionCode).apply();
+        abandonPendingSessions();
+        emitInstallResult("needsUser", null);
+    }
+
+    private android.content.SharedPreferences prefs() {
+        return getContext().getSharedPreferences("auto_updater", Context.MODE_PRIVATE);
     }
 
     // ------------------------------------------------------------- download
 
-    private void downloadApk(String urlString) {
+    /** Returns the finished file, or null after reporting the failure. */
+    private File downloadApk(String urlString) {
         HttpURLConnection connection = null;
         try {
             URL url = new URL(urlString);
@@ -128,16 +267,19 @@ public class AutoUpdaterPlugin extends Plugin {
             int code = connection.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
                 fail("Download failed: HTTP " + code);
-                return;
+                return null;
             }
 
             int total = connection.getContentLength();
-            File outputFile = apkTargetFile();
+            File outputFile = apkFile();
+            // Written aside and renamed when complete, so a dropped connection
+            // never leaves half an APK where a finished one is expected.
+            File partFile = new File(outputFile.getPath() + ".part");
             long written = 0;
             long lastEmit = 0;
 
             try (InputStream in = connection.getInputStream();
-                 OutputStream out = new FileOutputStream(outputFile)) {
+                 OutputStream out = new FileOutputStream(partFile)) {
                 byte[] buffer = new byte[16384];
                 int len;
                 while ((len = in.read(buffer)) > 0) {
@@ -152,16 +294,20 @@ public class AutoUpdaterPlugin extends Plugin {
             }
 
             emitProgress(written, total);
-            installApk(outputFile);
+            if (total > 0 && written != total) throw new IOException("connection dropped");
+            if (outputFile.exists() && !outputFile.delete()) throw new IOException("cannot replace the old file");
+            if (!partFile.renameTo(outputFile)) throw new IOException("cannot store the file");
+            return outputFile;
         } catch (IOException e) {
             Log.e(TAG, "download failed", e);
             fail("Download failed: " + e.getMessage());
+            return null;
         } finally {
             if (connection != null) connection.disconnect();
         }
     }
 
-    private File apkTargetFile() throws IOException {
+    private File apkFile() throws IOException {
         // App-specific external dir: readable by our FileProvider, no storage
         // permission needed, and it is cleaned up when the app is uninstalled.
         File dir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
@@ -218,9 +364,9 @@ public class AutoUpdaterPlugin extends Plugin {
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(getContext().getPackageName());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // Let the platform decide whether a confirmation is needed. For a
-            // self-update it usually is not.
-            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+            // An app updating itself needs no confirmation here; the platform
+            // still answers STATUS_PENDING_USER_ACTION when it wants one.
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
         }
 
         int sessionId = installer.createSession(params);
@@ -307,6 +453,13 @@ public class AutoUpdaterPlugin extends Plugin {
                 PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
 
+        if (silentInstall && status != PackageInstaller.STATUS_SUCCESS) {
+            // In the background: a dialog cannot be opened from here.
+            refuseSilent();
+            cleanupReceiver();
+            return;
+        }
+
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             // We must launch the confirmation ourselves or the install hangs
             // forever waiting for a dialog nobody opened. The app is in the
@@ -346,22 +499,11 @@ public class AutoUpdaterPlugin extends Plugin {
         if (error != null) data.put("error", error);
         runOnUiThread(() -> {
             try {
-                notifyListeners("installResult", data);
+                notifyListeners("installResult", data, true);
             } catch (Exception e) {
                 Log.w(TAG, "install result emit failed", e);
             }
         });
-    }
-
-    @Override
-    protected void handleOnActivityResult(int requestCode, int resultCode, Intent data) {
-        super.handleOnActivityResult(requestCode, resultCode, data);
-        if (requestCode == OPEN_SETTINGS_REQUEST && pendingInstallCall != null) {
-            JSObject result = new JSObject();
-            result.put("canInstall", canInstallPackages());
-            pendingInstallCall.resolve(result);
-            pendingInstallCall = null;
-        }
     }
 
     // ---------------------------------------------------------------- helpers

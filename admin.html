@@ -1155,8 +1155,8 @@
               </div>
               <div id="tfaDisableBox" class="hidden">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-xs" style="color:var(--text-muted);" data-i18n="se.tfaDisableHint">Enter a current 6-digit code to disable</span>
-                  <input id="tfaDisableCode" class="input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" dir="ltr" style="background:var(--bg); width:9rem; letter-spacing:.25em; text-align:center;" aria-label="6-digit code" />
+                  <span class="text-xs" style="color:var(--text-muted);" data-i18n="se.tfaDisableHint">Enter a current 6-digit code or a recovery code to disable</span>
+                  <input id="tfaDisableCode" class="input" type="text" maxlength="10" placeholder="123456" dir="ltr" style="background:var(--bg); width:9rem; letter-spacing:.25em; text-align:center;" aria-label="6-digit code" />
                   <button id="tfaDisableBtn" class="btn btn-danger btn-sm" data-i18n="se.tfaDisable">Disable 2FA</button>
                 </div>
               </div>
@@ -1351,7 +1351,7 @@
 
           <label class="text-xs uppercase tracking-widest opacity-60 block mb-1.5 arabic-text" style="color: var(--text-muted);">Days Open / عدد الأيام</label>
           <div class="flex flex-wrap gap-2">
-            <input id="userDays" type="number" min="1" value="30" class="input w-24" style="background: var(--bg);" />
+            <input id="userDays" type="number" min="0" max="3650" value="30" class="input w-24" style="background: var(--bg);" />
             <button type="button" class="btn btn-secondary btn-sm" data-days="7">+7</button>
             <button type="button" class="btn btn-secondary btn-sm" data-days="30">+30</button>
             <button type="button" class="btn btn-secondary btn-sm" data-days="90">+90</button>

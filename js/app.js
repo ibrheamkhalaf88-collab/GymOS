@@ -3,17 +3,30 @@
 // Screens: dashboard / roster / hardware / ledger / reports / profile
 // ============================================================
 
-import { store, PLANS, planPrices, savePlanPrices } from "./store.js";
+import {
+  AUTO_CATEGORIES, CATEGORIES, METHODS, categoryName, changePct, debtors, monthSummary, monthlyHistory,
+  salaryOwed, totals, trainerStats, unpaidBills,
+} from "./finance.js";
+import { store, uid, PLANS, planPrices, savePlanPrices, memberStatus as effStatus, paidUntil } from "./store.js";
 import { clearJwt, getJwt } from "./db.js";
 import { license } from "./license.js";
 import { i18n, currentLang } from "./i18n.js";
 import { showToast, openModal, confirmDialog, fmt, initials, escapeHtml } from "./ui.js";
-import { sanitizeName, sanitizeAmount, sanitizePhone, validatePassword } from "./validate.js";
+import { sanitizeName, sanitizeAmount, sanitizePhone, validatePassword, csvCell } from "./validate.js";
 import { appConfig } from "./config.js";
 import { install as installAccess, requireWrite } from "./access.js";
 import { isNativeApp } from "./native-oauth.js";
 import { isNewer, pickApkAsset, normalizeTag } from "./version.js";
 import "./sync-status-ui.js";
+
+// Before anything reads the store: a licence without a session must not use the
+// data keys shared by every gym on this device.
+store.ensureCodeSession();
+
+// store.js raises this when the browser refuses a write because storage is full.
+window.addEventListener("dp:storagefull", () => {
+  showToast("الذاكرة ممتلئة — صدّر نسخة احتياطية فوراً / Storage full — export a backup now", "err", 6000);
+});
 
 // Build-time injected commit SHA (set by CI/CD or local build)
 const COMMIT_SHA = (typeof __COMMIT_SHA__ !== "undefined" ? __COMMIT_SHA__ : "local-dev");
@@ -24,8 +37,10 @@ let currentTab = "dashboard";
 let charts = [];
 
 // ---------- In-app update (native APK only) — download & install in-app ----------
-// Checked on every start (throttled to one GitHub API call per 6h) and on demand
-// from the profile screen. The pure comparison helpers live in js/version.js and
+// Checked on start and whenever the app comes back to the front (one GitHub API
+// call per 6h at most), and on demand from the profile screen. A new version is
+// downloaded in the background and installed when the user leaves the app; where
+// Android insists on a confirmation, a dismissible bar offers it instead. The pure comparison helpers live in js/version.js and
 // the native installer in android/.../AutoUpdaterPlugin.java.
 const UPDATE_CHECK_KEY = "dp_last_version_check";
 const UPDATE_CHECK_INTERVAL = 6 * 3600 * 1000;
@@ -33,6 +48,7 @@ const RELEASES_API = "https://api.github.com/repos/ibrheamkhalaf88-collab/GymOS/
 const RELEASES_PAGE = "https://github.com/ibrheamkhalaf88-collab/GymOS/releases/latest";
 
 enforceUpdateIfNeeded().catch(() => {});
+watchForUpdates();
 
 // The version actually installed on the device. Capacitor's App plugin knows it
 // for real; appConfig.appVersion is only the version this bundle was built for.
@@ -88,15 +104,69 @@ async function enforceUpdateIfNeeded(manual = false) {
   }
 
   const current = await installedVersion();
-  localStorage.setItem(UPDATE_CHECK_KEY, String(Date.now()));
-
   const latest = normalizeTag(release.tag_name);
+  const apk = pickApkAsset(release);
+  // A release exists a few minutes before its APK is attached: look again soon.
+  if (apk || !isNewer(latest, current)) localStorage.setItem(UPDATE_CHECK_KEY, String(Date.now()));
+
   if (!latest || !isNewer(latest, current)) {
     if (manual) showToast(`أنت على آخر إصدار (v${current})`);
     return;
   }
 
-  await autoDownloadAndInstall(pickApkAsset(release) || RELEASES_PAGE);
+  if (manual) { await autoDownloadAndInstall(apk || RELEASES_PAGE); return; }
+  const updater = updaterPlugin();
+  if (!apk || !updater) return;
+  offerUpdate(await updater.prepareUpdate({ url: apk, version: latest }));
+}
+
+function watchForUpdates() {
+  const updater = isNativeApp() ? updaterPlugin() : null;
+  if (!updater) return;
+  updater.preparedUpdate().then(offerUpdate).catch(() => {});
+  updater.addListener("installResult", (d) => {
+    if (d && d.status === "needsUser") updater.preparedUpdate().then(offerUpdate).catch(() => {});
+  });
+  // Opening the photo or file picker also hides the page; the app must not be
+  // replaced while the user is choosing a file or filling in a form.
+  let pickingFile = false;
+  document.addEventListener("click", (e) => { pickingFile = !!e.target.closest?.('input[type="file"]'); }, true);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") { enforceUpdateIfNeeded().catch(() => {}); return; }
+    if (!pickingFile && !document.querySelector(".modal-backdrop, #dp-update-overlay")) updater.installSilently().catch(() => {});
+  });
+}
+
+// `ready` is { version, silent }: silent ones install themselves.
+function offerUpdate(ready) {
+  if (!ready || !ready.version || ready.silent || document.getElementById("dp-update-bar-offer")) return;
+  const el = document.createElement("div");
+  el.id = "dp-update-bar-offer";
+  el.dir = "rtl";
+  el.style.cssText = "position:fixed;inset-inline:12px;bottom:calc(96px + env(safe-area-inset-bottom));z-index:60;display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:14px;background:#171717;border:1px solid #ccff00;color:#fff;font-size:14px";
+  el.innerHTML = `<span style="flex:1">تحديث جديد جاهز (${escapeHtml(ready.version)})</span>
+    <button data-go style="padding:8px 16px;border-radius:10px;background:#ccff00;color:#000;font-weight:800">تثبيت</button>
+    <button data-later style="padding:8px;color:#bdbdbd">لاحقاً</button>`;
+  el.querySelector("[data-later]").onclick = () => el.remove();
+  el.querySelector("[data-go]").onclick = async () => {
+    const updater = updaterPlugin();
+    try {
+      if (await mayInstall(updater)) { await updater.installUpdate(); el.remove(); }
+      else showToast("فعّل «السماح من هذا المصدر» ثم اضغط تثبيت", "err");
+    } catch (e) {
+      console.error("[AutoUpdater] install failed:", e);
+      showToast("ما تثبّت التحديث، حاول مرة ثانية", "err");
+    }
+  };
+  document.body.appendChild(el);
+}
+
+async function mayInstall(updater) {
+  const perm = await updater.checkInstallPermission().catch(() => ({ canInstall: true }));
+  if (!perm || perm.canInstall !== false) return true;
+  await updater.openInstallSettings().catch(() => {});
+  const again = await updater.checkInstallPermission().catch(() => ({ canInstall: false }));
+  return !!again && again.canInstall !== false;
 }
 
 function updaterPlugin() {
@@ -114,18 +184,9 @@ async function autoDownloadAndInstall(apkUrl) {
   }
 
   try {
-    const perm = await updater.checkInstallPermission().catch(() => ({ canInstall: true }));
-    if (perm && perm.canInstall === false) {
-      showDownloadingOverlay(
-        "نحتاج إذن التثبيت",
-        "فعّل «السماح بتثبيت التطبيقات غير المعروفة» لهذا التطبيق ثم أعد المحاولة."
-      );
-      await updater.openInstallSettings().catch(() => {});
-      const again = await updater.checkInstallPermission().catch(() => ({ canInstall: false }));
-      if (!again || again.canInstall === false) {
-        showUpdateOverlay(apkUrl);
-        return;
-      }
+    if (!(await mayInstall(updater))) {
+      showToast("فعّل «السماح من هذا المصدر» ثم أعد المحاولة", "err");
+      return;
     }
 
     showDownloadingOverlay();
@@ -188,13 +249,19 @@ function sanitizeUrl(url) {
 
 function showUpdateOverlay(apkUrl) {
   const safeUrl = sanitizeUrl(apkUrl);
-  document.body.innerHTML = '<div style="position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;background:#000;color:#fff;text-align:center;padding:32px;font-family:sans-serif">' +
+  document.getElementById("dp-update-overlay")?.remove();
+  const el = document.createElement("div");
+  el.id = "dp-update-overlay";
+  el.innerHTML = '<div style="position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;background:#000;color:#fff;text-align:center;padding:32px;font-family:sans-serif">' +
     '<div style="font-size:72px;color:#ccff00">⬇</div>' +
-    '<h1 style="font-size:24px;margin:0;font-weight:800">تحديث مطلوب</h1>' +
-    '<p style="color:#bdbdbd;max-width:300px;margin:0;line-height:1.6;direction:rtl">يتوفر إصدار أحدث من التطبيق. يرجى التحديث للمتابعة.</p>' +
+    '<h1 style="font-size:24px;margin:0;font-weight:800">تحديث جديد</h1>' +
+    '<p style="color:#bdbdbd;max-width:300px;margin:0;line-height:1.6;direction:rtl">يتوفر إصدار أحدث من التطبيق. نزّله من هنا، وبياناتك تبقى كما هي.</p>' +
     '<a href="' + safeUrl + '" target="_blank" rel="noopener" style="margin-top:8px;padding:14px 28px;border-radius:14px;background:#ccff00;color:#000;font-weight:800;text-decoration:none">تحديث الآن</a>' +
-    '<p style="font-size:11px;color:#777;margin:8px 0 0">Update / حدّث التطبيق</p>' +
+    '<button style="padding:10px 24px;color:#bdbdbd">لاحقاً / Later</button>' +
     '</div>';
+  // The gym keeps working on the old version: an update screen must never lock it out.
+  el.querySelector("button").onclick = () => el.remove();
+  document.body.appendChild(el);
 }
 
 // ---------- Guards ----------
@@ -321,11 +388,6 @@ async function initApp() {
   if (loadingOverlay) {
     loadingOverlay.remove();
   }
-  // Surface a full-storage failure so the user can export a backup instead of
-  // silently losing data. (store.js dispatches dp:storagefull on quota exceeded.)
-  window.addEventListener("dp:storagefull", () => {
-    showToast("الذاكرة ممتلئة — صدّر نسخة احتياطية فوراً / Storage full — export a backup now", "err", 6000);
-  });
 }
 
 async function hydrateAuth() {
@@ -392,8 +454,6 @@ async function hydrateAuth() {
     }
   }
 }
-
-// Backward compatibility - alias for existing code (initApp is already defined above)
 
 // Prompt user to enter their gym name
 async function promptGymName(user) {
@@ -522,6 +582,14 @@ const DAY = 86400000;
 function gymName() {
   return (localStorage.getItem("dp_gym_name") || "").trim() || "DIGITAL PULSE";
 }
+// The gym name is shared between the gym's devices; this device's copy follows it.
+function applySharedSettings() {
+  const name = store.setting("gymName");
+  if (typeof name === "string") {
+    if (name) localStorage.setItem("dp_gym_name", name); else localStorage.removeItem("dp_gym_name");
+  }
+  applyGymName();
+}
 function applyGymName() {
   document.querySelectorAll("[data-gym-name]").forEach((el) => { el.textContent = gymName(); });
 }
@@ -552,7 +620,7 @@ function syncExpiryNotifications() {
   const now = Date.now();
   let added = 0;
   store.all("members").forEach((m) => {
-    if (added >= 10 || !m.expiresAt) return;
+    if (added >= 10 || !m.expiresAt || m.status === "frozen") return;
     const left = m.expiresAt - now;
     const within3d = left > 0 && left <= 3 * DAY;
     const expired3d = left <= 0 && left >= -3 * DAY;
@@ -575,10 +643,6 @@ function syncExpiryNotifications() {
   }
 }
 
-function effStatus(m) {
-  if (Date.now() > m.expiresAt) return "expired";
-  return m.status === "frozen" ? "frozen" : (m.status === "trial" && Date.now() <= m.expiresAt ? "trial" : "active");
-}
 // Orphaned/trial accounts sign in without a dp_license record — synthesize one
 // from the demo session so the dashboard & profile always render.
 function effectiveLicense() {
@@ -634,6 +698,9 @@ function rerender() { show(currentTab, true); }
 store.subscribe("members", () => rerender());
 store.subscribe("devices", () => rerender());
 store.subscribe("ledger", () => rerender());
+store.subscribe("trainers", () => rerender());
+store.subscribe("bills", () => rerender());
+store.subscribe("settings", () => { applySharedSettings(); rerender(); });
 document.addEventListener("langchange", rerender);
 
 // ---------- Router ----------
@@ -803,11 +870,11 @@ function viewDashboard() {
   // the last 7 — the owner's daily follow-up list. Each row jumps straight
   // into a WhatsApp message. The full count feeds the stat card.
   const expiringAll = store.all("members")
-    .filter((m) => { const left = m.expiresAt - Date.now(); return left > 0 && left <= 7 * DAY; })
+    .filter((m) => { const left = m.expiresAt - Date.now(); return m.status !== "frozen" && left > 0 && left <= 7 * DAY; })
     .sort((a, b) => a.expiresAt - b.expiresAt);
   const expiring = expiringAll.slice(0, 6);
   const winback = store.all("members")
-    .filter((m) => { const left = m.expiresAt - Date.now(); return left <= 0 && left >= -7 * DAY; })
+    .filter((m) => { const left = m.expiresAt - Date.now(); return m.status !== "frozen" && left <= 0 && left >= -7 * DAY; })
     .sort((a, b) => b.expiresAt - a.expiresAt)
     .slice(0, 6);
   syncExpiryNotifications();
@@ -1211,7 +1278,7 @@ function viewRoster() {
     <button id="addMemberBtn" class="btn-primary flex items-center gap-2">
       <span class="material-symbols-outlined text-[20px]">person_add</span> ADD MEMBER
     </button>`;
-  $("#addMemberBtn").onclick = openMemberModal;
+  $("#addMemberBtn").onclick = () => openMemberModal();
   $("#addSalaryBtn")?.addEventListener("click", openSalaryModal);
   $("#addTrainerBtn")?.addEventListener("click", () => openTrainerForm());
   $("#newTrainerBtn")?.addEventListener("click", () => openTrainerForm());
@@ -1232,6 +1299,7 @@ function trainerCard(t) {
   const st = trainerStatus(t);
   const paid = st.active;
   const contractOver = t.contractEnd && Date.now() > t.contractEnd;
+  const signups = trainerPortalOn() ? trainerStats(t.id, store.all("members"), []) : null;
   return `
   <div data-trainer="${t.id}" class="bg-surface cyber-border ${(!paid || contractOver) ? "border-s-2 !border-s-alert" : ""} rounded-lg p-4 flex items-center gap-4 hover:bg-surface-hover transition-colors cursor-pointer group active:scale-[0.98]">
     <div class="relative shrink-0">
@@ -1251,6 +1319,7 @@ function trainerCard(t) {
             : `🔴 انتهت باقة الراتب${st.until ? ` بتاريخ ${fmt.date(st.until, currentLang())}` : ""} — يتطلب تجديد`}
       </p>
       <p class="font-body text-[11px] text-muted mt-0.5" dir="ltr">${fmt.money(t.salary)}/mo</p>
+      ${signups ? `<p class="font-body text-xs mt-0.5" dir="rtl">🆕 سجّل هذا الشهر: <b class="text-primary">${signups.month}</b> · المجموع: <b>${signups.total}</b></p>` : ""}
       <div class="flex gap-2 mt-2 flex-wrap">
         <span class="px-2 py-0.5 rounded bg-surface-container-highest text-muted text-[10px] font-label tracking-wider uppercase border border-outline-variant">📅 بدأ: ${t.startedAt ? fmt.date(t.startedAt, currentLang()) : "—"}</span>
         ${t.contractEnd ? `<span class="px-2 py-0.5 rounded bg-surface-container-highest ${contractOver ? "text-alert border-alert/30" : "text-muted"} text-[10px] font-label tracking-wider uppercase border border-outline-variant">⏳ ينتهي: ${fmt.date(t.contractEnd, currentLang())}</span>` : ""}
@@ -1483,9 +1552,26 @@ function openMemberModal(id = null) {
         <label>Start Date / تاريخ البداية</label>
       </div>`}
       <div class="field-wrapper">
-        <input name="paidAmount" type="number" min="0" step="0.5" value="${m ? m.paidAmount ?? 0 : prices[PLANS[0].key]}" class="dp-field" placeholder=" " />
-        <label>${t.paidAmount} ($)</label>
+        <input name="dueAmount" type="number" min="0" step="any" value="${Number(m?.dueAmount) || 0}" class="dp-field" placeholder=" " />
+        <label>المتبقي عليه — دين ($)</label>
       </div>
+      ${m ? "" : `<div class="grid grid-cols-2 gap-3">
+        <div class="field-wrapper">
+          <input name="paidAmount" type="number" min="0" step="any" value="${prices[PLANS[0].key]}" class="dp-field" placeholder=" " />
+          <label>${t.paidAmount} ($)</label>
+        </div>
+        <div class="field-wrapper">
+          <select name="method" class="dp-field">${methodOptions()}</select>
+          <label>طريقة الدفع</label>
+        </div>
+      </div>`}
+      ${trainerPortalOn() && store.all("trainers").length ? `<div class="field-wrapper">
+        <select name="trainerId" class="dp-field">
+          <option value="">بدون / None</option>
+          ${store.all("trainers").map((tr) => `<option value="${escapeHtml(tr.id)}" ${tr.id === m?.trainerId ? "selected" : ""}>${escapeHtml(tr.name)}</option>`).join("")}
+        </select>
+        <label>سجّل عن طريق المدرب</label>
+      </div>` : ""}
       <div class="flex gap-3 pt-2">
         <button type="button" data-close class="btn-secondary flex-1">${t.cancel}</button>
         <button type="submit" class="btn-primary flex-1">${t.save}</button>
@@ -1645,12 +1731,11 @@ function openMemberModal(id = null) {
       phone: strip(fd.get("phone")),
       tag: m ? (m.tag || "") : "", // tag field removed from the form — never wipe an existing tag on edit
       plan: fd.get("plan"),
-      paidAmount: Number(fd.get("paidAmount")) || 0,
+      dueAmount: Math.max(0, Number(fd.get("dueAmount")) || 0),
+      ...(fd.has("trainerId") ? { trainerId: fd.get("trainerId") } : {}),
     };
     if (m) {
-      const patch = { ...data };
-      delete patch.paidAmount;
-      const res = store.update("members", id, patch);
+      const res = store.update("members", id, data);
       if (!res) return; // access gate opened — don't claim it saved
     } else {
       const startVal = fd.get("startDate");
@@ -1667,12 +1752,13 @@ function openMemberModal(id = null) {
       }
       const res = store.insert("members", {
         ...data,
+        paidAmount: Number(fd.get("paidAmount")) || 0,
         photo: "",
         status: data.plan === "trial" ? "trial" : "active",
         joinDate: joinTs,
         expiresAt: joinTs + days * DAY,
         checkins: 0,
-      });
+      }, { method: fd.get("method") });
       if (!res) return; // access gate opened — don't claim it saved
     }
     mod.close();
@@ -1684,6 +1770,7 @@ function openMemberDetail(id) {
   const m = store.get("members", id);
   const t = i18n.t;
   const st = effStatus(m);
+  const coach = store.get("trainers", m.trainerId);
   const avatarClass = st === "expired" ? "avatar-alert" : st === "trial" ? "avatar-frost" : "avatar-volt";
   const statusBadge = st === "expired" ? `<span class="badge badge-alert">منتهي</span>` : st === "trial" ? `<span class="badge badge-frost">تجريبي</span>` : st === "frozen" ? `<span class="badge badge-muted">مجمد</span>` : `<span class="badge badge-volt">نشط</span>`;
   
@@ -1707,6 +1794,8 @@ function openMemberDetail(id) {
         <div class="p-3 bg-bg rounded-xl"><p class="text-[10px] uppercase tracking-widest text-muted mb-1">${t.checkins}</p><p class="font-headline">${m.checkins || 0}</p></div>
       </div>
       ${m.tag ? `<div class="mt-3"><span class="badge badge-muted">${escapeHtml(m.tag)}</span></div>` : ""}
+      ${coach ? `<p class="text-xs text-muted mt-3" dir="rtl">🏋️ المدرب: ${escapeHtml(coach.name)}${m.addedBy === "trainer" ? " (سجّله بنفسه)" : ""}</p>` : ""}
+      ${Number(m.dueAmount) > 0 ? `<div class="flex items-center justify-between gap-3 mt-3" dir="rtl"><p class="text-sm text-accent">المتبقي عليه: <b dir="ltr">${fmt.money(m.dueAmount)}</b></p><button data-collect class="btn-secondary text-xs px-4 py-2">تحصيل</button></div>` : ""}
     </div>
     <div class="flex gap-3">
       <button data-renew class="btn-primary flex-1">${t.renew}</button>
@@ -1722,6 +1811,7 @@ function openMemberDetail(id) {
     </div>`);
 
   mod.el.querySelector("[data-edit]").onclick = () => { mod.close(); openMemberModal(id); };
+  mod.el.querySelector("[data-collect]")?.addEventListener("click", () => { mod.close(); openCollectModal(id); });
   mod.el.querySelector("[data-del]").onclick = async () => {
     mod.close();
     const ok = await confirmDialog({
@@ -1775,21 +1865,22 @@ function printMemberCard(m) {
   </div>`);
 }
 
-function printMonthlyReport() {
-  const AR_MONTHS = ["كانون الثاني","شباط","آذار","نيسان","أيار","حزيران","تموز","آب","أيلول","تشرين الأول","تشرين الثاني","كانون الأول"];
-  const base = reportMonth(reportOffset);
-  const mStart = base.getTime(); const nxt = new Date(base); nxt.setMonth(base.getMonth() + 1); const mEnd = nxt.getTime();
-  const rows = store.all("ledger").filter((l) => l.date >= mStart && l.date < mEnd).sort((a, b) => a.date - b.date);
-  const rev = rows.filter((l) => l.type === "revenue").reduce((s, l) => s + Number(l.amount || 0), 0);
-  const exp = rows.filter((l) => l.type === "expense").reduce((s, l) => s + Number(l.amount || 0), 0);
-  const money = (n) => `$${Number(n).toFixed(2)}`;
+function printMonthlyReport(offset = reportOffset) {
+  const base = reportMonth(offset);
+  const s = monthSummary(store.all("ledger"), offset);
+  const rows = s.rows.sort((a, b) => a.date - b.date);
+  const money = (n) => `${n < 0 ? "-" : ""}$${Math.abs(Number(n)).toFixed(2)}`;
+  const line = (name, x) => `<div class="sub">${name}إيرادات: ${money(x.revenue)} · مصروفات: ${money(x.expenses)} · صافي: ${money(x.net)}</div>`;
+  const groups = (title, list) => `<table><thead><tr><th>${title}</th><th></th></tr></thead><tbody>${list.map(([key, amount]) =>
+    `<tr><td>${escapeHtml(categoryName(key)[1])}</td><td dir="ltr">${money(amount)}</td></tr>`).join("") || `<tr><td colspan="2">لا يوجد</td></tr>`}</tbody></table><br>`;
   openPrintWindow(`تقرير ${gymName()}`, `
     <h1>${escapeHtml(gymName())} — تقرير ${base.getMonth() + 1}/${base.getFullYear()}</h1>
-    <div class="sub">إيرادات: ${money(rev)} · مصروفات: ${money(exp)} · صافي: ${money(rev - exp)}</div>
-    <table><thead><tr><th>التاريخ</th><th>البيان</th><th>النوع</th><th>المبلغ</th></tr></thead><tbody>
-      ${rows.map((l) => `<tr><td>${fmt.date(l.date)}</td><td>${escapeHtml(l.note || l.title || "—")}</td><td>${l.type === "revenue" ? "إيراد" : "مصروف"}</td><td dir="ltr">${money(l.amount)}</td></tr>`).join("") || `<tr><td colspan="4" style="text-align:center;color:#888">لا حركات هذا الشهر</td></tr>`}
-      <tr class="tot"><td colspan="3">الصافي</td><td dir="ltr">${money(rev - exp)}</td></tr>
-    </tbody></table>`, 640);
+    ${line("", s)}${line("الشهر السابق — ", s.previous)}
+    ${groups("الإيرادات حسب التصنيف", s.revenueBy)}${groups("المصروفات حسب التصنيف", s.expenseBy)}
+    <table><thead><tr><th>التاريخ</th><th>البيان</th><th>التصنيف</th><th>الدفع</th><th>المبلغ</th></tr></thead><tbody>
+      ${rows.map((l) => `<tr><td>${fmt.date(l.date)}</td><td>${escapeHtml(l.description || "—")}</td><td>${escapeHtml(categoryName(l.category)[1])}</td><td>${METHODS[l.method] || "—"}</td><td dir="ltr">${money(l.type === "expense" ? -l.amount : l.amount)}</td></tr>`).join("") || `<tr><td colspan="5" style="text-align:center;color:#888">لا حركات هذا الشهر</td></tr>`}
+      <tr class="tot"><td colspan="4">الصافي</td><td dir="ltr">${money(s.net)}</td></tr>
+    </tbody></table>`, 720);
 }
 
 // ---------- Gym name (branding) ----------
@@ -1810,8 +1901,8 @@ function openGymNameModal() {
   $("#gymNameForm", mod.el).addEventListener("submit", (e) => {
     e.preventDefault();
     const v = String(new FormData(e.target).get("gname") || "").replace(/[<>]/g, "").trim().slice(0, 40);
-    if (v) localStorage.setItem("dp_gym_name", v); else localStorage.removeItem("dp_gym_name");
-    applyGymName();
+    if (!store.saveSetting("gymName", v)) return; // access gate opened
+    applySharedSettings();
     mod.close();
     showToast("Saved / تم الحفظ");
     viewProfile();
@@ -1820,9 +1911,8 @@ function openGymNameModal() {
 
 // ---------- CSV export members + ledger ----------
 function downloadCSV(filename, headers, rows) {
-  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   // BOM first so Excel reads the Arabic text as UTF-8 instead of mojibake.
-  const csv = "﻿" + [headers.map(esc).join(","), ...rows.map((r) => r.map(esc).join(","))].join("\r\n");
+  const csv = "﻿" + [headers.map(csvCell).join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\r\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -1836,16 +1926,17 @@ function exportCSVs() {
   const plans = i18n.t.plans;
   const members = store.all("members");
   downloadCSV(`members-${today}.csv`,
-    ["id", "name", "phone", "plan", "joinDate", "expiresAt", "status"],
+    ["id", "name", "phone", "plan", "joinDate", "expiresAt", "status", "due", "trainer"],
     members.map((m) => [m.id, m.name, m.phone || "", String(plans[m.plan] || m.plan),
       m.joinDate ? new Date(m.joinDate).toISOString().slice(0, 10) : "",
-      m.expiresAt ? new Date(m.expiresAt).toISOString().slice(0, 10) : "", effStatus(m)]));
+      m.expiresAt ? new Date(m.expiresAt).toISOString().slice(0, 10) : "", effStatus(m),
+      Number(m.dueAmount) || 0, store.get("trainers", m.trainerId)?.name || ""]));
   const ledger = store.all("ledger");
   // A second instant download can be swallowed by the browser — stagger it.
   setTimeout(() => downloadCSV(`ledger-${today}.csv`,
-    ["id", "date", "type", "amount", "note"],
+    ["id", "date", "type", "category", "method", "amount", "description"],
     ledger.map((l) => [l.id, l.date ? new Date(l.date).toISOString().slice(0, 10) : "",
-      l.type, Number(l.amount) || 0, l.note || l.title || ""])), 350);
+      l.type, categoryName(l.category)[1], METHODS[l.method] || "", Number(l.amount) || 0, l.description || ""])), 350);
   showToast("CSV exported / تم تصدير جداول الأعضاء والمالية");
 }
 
@@ -1875,7 +1966,7 @@ function openPlanPrices(onSaved) {
     const fd = new FormData(e.target);
     const next = {};
     PLANS.forEach((p) => { next[p.key] = Number(fd.get(p.key)) || 0; });
-    savePlanPrices(next);
+    if (!savePlanPrices(next)) return; // access gate opened
     mod.close();
     showToast("Prices saved / تم حفظ الأسعار");
     onSaved && onSaved();
@@ -1893,11 +1984,14 @@ function openRenewModal(id) {  const m = store.get("members", id);
           <input name="days" type="number" min="1" max="1095" value="30" class="dp-field mt-1" /></div>
         <div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">${t.amount} ($)</label>
           <input name="amount" type="number" min="0" step="0.5" value="${planPrices()[m.plan] ?? m.paidAmount ?? 0}" class="dp-field mt-1" /></div>
+        <div><label class="${FIELD_LABEL}">المتبقي عليه ($)</label>
+          <input name="due" type="number" min="0" step="any" value="${Number(m.dueAmount) || 0}" class="dp-field mt-1" /></div>
+        <div><label class="${FIELD_LABEL}">طريقة الدفع</label><select name="method" class="dp-field mt-1">${methodOptions()}</select></div>
       </div>
       <p class="text-[11px] text-muted font-headline uppercase tracking-widest">${t.renew} — Basis / أساس التجديد</p>
       <div class="flex flex-col gap-2">
-        ${m.expiresAt > Date.now() ? `<button type="button" data-base="expiry" class="py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.renew} — من تاريخ الانتهاء (From expiry)</button>` : ""}
-        <button type="button" data-base="today" class="py-3 rounded-xl ${m.expiresAt > Date.now() ? "border border-primary-fixed text-primary-fixed" : "bg-primary-fixed text-black"} font-headline font-bold uppercase text-sm pressable">${t.renew} — من اليوم (From today)</button>
+        ${paidUntil(m) > Date.now() ? `<button type="button" data-base="expiry" class="py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.renew} — من تاريخ الانتهاء (From expiry)</button>` : ""}
+        <button type="button" data-base="today" class="py-3 rounded-xl ${paidUntil(m) > Date.now() ? "border border-primary-fixed text-primary-fixed" : "bg-primary-fixed text-black"} font-headline font-bold uppercase text-sm pressable">${t.renew} — من اليوم (From today)</button>
       </div>
       <div class="flex gap-3 pt-1">
         <button type="button" data-close class="flex-1 py-3 rounded-xl border border-outline-variant text-muted font-bold uppercase text-sm pressable">${t.cancel}</button>
@@ -1911,10 +2005,15 @@ function openRenewModal(id) {  const m = store.get("members", id);
     const fd = new FormData($("#renewForm", mod.el));
     const days = Number(fd.get("days")) || 30;
     const amount = Number(fd.get("amount")) || 0;
-    const base = btn.dataset.base === "today" ? Date.now() : m.expiresAt;
-    store.update("members", id, { expiresAt: base + days * DAY, status: m.plan === "trial" ? "trial" : "active" });
+    const base = btn.dataset.base === "today" ? Date.now() : paidUntil(m);
+    const saved = store.update("members", id, {
+      expiresAt: base + days * DAY, status: m.plan === "trial" ? "trial" : "active", remainingDays: null, frozenAt: null,
+      dueAmount: Math.max(0, Number(fd.get("due")) || 0),
+    });
+    if (!saved) return; // access gate opened — don't claim it renewed
     if (amount > 0) {
-      store.insert("ledger", { type: "revenue", amount, description: `Renewal: ${m.name}`, category: "subscriptions", date: Date.now() });
+      store.insert("ledger", { type: "revenue", amount, description: `Renewal: ${m.name}`, category: "subscriptions",
+        method: fd.get("method"), memberId: id, ...(m.trainerId ? { trainerId: m.trainerId } : {}), date: Date.now() });
     }
     mod.close();
     showToast("Renewed / تم التجديد");
@@ -2047,6 +2146,7 @@ function markRepaired(d) {
       amount: cost,
       description: `Repair: ${d.name}`,
       category: "maintenance",
+      method: "cash",
       date: Date.now(),
     });
     // null = the access gate refused the write (read-only / locked)
@@ -2070,99 +2170,109 @@ let ledgerQuery = "";     // case-insensitive match on l.description
 let ledgerShown = 15;     // rows visible; "Show more" adds 15
 
 function viewLedger() {
-  const AR_MONTHS = ["كانون الثاني","شباط","آذار","نيسان","أيار","حزيران","تموز","آب","أيلول","تشرين الأول","تشرين الثاني","كانون الأول"];
-  const EN_MONTHS = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
-  const arDigits = (n) => String(n).replace(/\d/g, (d) => "0123456789"[d]);
-
   // Selected month (offset from current month)
   const base = new Date(); base.setDate(1); base.setHours(0, 0, 0, 0); base.setMonth(base.getMonth() + (ledgerOffset || 0));
-  const mStart = base.getTime();
-  const nxt = new Date(base); nxt.setMonth(base.getMonth() + 1);
-  const mEnd = nxt.getTime();
-  const inMonth = (l) => l.date >= mStart && l.date < mEnd;
-
   const ledgerAll = store.all("ledger");
-  const revenue = ledgerAll.filter((l) => l.type === "revenue" && inMonth(l)).reduce((s, l) => s + Number(l.amount || 0), 0);
-  const expenses = ledgerAll.filter((l) => l.type === "expense" && inMonth(l)).reduce((s, l) => s + Number(l.amount || 0), 0);
-  const profit = revenue - expenses;
-  const ledger = ledgerAll.filter(inMonth);
+  const s = monthSummary(ledgerAll, ledgerOffset || 0);
+  const ledger = s.rows;
 
   // Ledger v2: apply the chip filter + description search to the month's rows
   const q = ledgerQuery.trim().toLowerCase();
   const filtered = ledger.filter((l) =>
     (ledgerFilter === "all" || l.type === ledgerFilter) &&
-    (!q || String(l.description || "").toLowerCase().includes(q)));
-  // Filtered totals for the table footer
-  const fIn = filtered.filter((l) => l.type === "revenue").reduce((s, l) => s + Number(l.amount || 0), 0);
-  const fOut = filtered.filter((l) => l.type === "expense").reduce((s, l) => s + Number(l.amount || 0), 0);
-  const fNet = fIn - fOut;
-
-  const mNum = String(base.getMonth() + 1).padStart(2, "0");
-  const monthLabel = `${mNum} · ${base.getFullYear()}`;
-  const monthLabelAr = `${mNum} · ${arDigits(base.getFullYear())}`;
+    (!q || `${l.description || ""} ${categoryName(l.category).join(" ")}`.toLowerCase().includes(q)))
+    .sort((a, b) => b.date - a.date);
+  const f = totals(filtered); // for the table footer
 
   // Quick-jump options: last 12 months (numbered)
   let jumpOptions = "";
-  for (let o = 0; o >= -11; o--) {
+  for (let o = 0; o >= Math.min(-11, ledgerOffset || 0); o--) {
     const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + o);
-    const sel = o === (ledgerOffset || 0) ? "selected" : "";
-    jumpOptions += `<option value="${o}" ${sel}>${d.getMonth() + 1} · ${d.getFullYear()}</option>`;
+    jumpOptions += `<option value="${o}" ${o === (ledgerOffset || 0) ? "selected" : ""}>${d.getMonth() + 1} · ${d.getFullYear()}</option>`;
   }
 
-  // ---- Trainer salary reminders (current real month) ----
-  const trainers = store.all("trainers");
-  const nowM = new Date(); nowM.setDate(1); nowM.setHours(0, 0, 0, 0);
-  const due = trainers.filter((t) => !trainerStatus(t).active && !trainerStatus(t).ended);
-  const dueTotal = due.reduce((s, t) => s + Number(t.salary || 0), 0);
+  // ---- What has to be paid now: salaries and fixed bills (current real month) ----
+  const due = store.all("trainers").filter((t) => !trainerStatus(t).active && !trainerStatus(t).ended);
+  const dueTotal = due.reduce((sum, t) => sum + salaryOwed(t, ledgerAll).amount, 0);
   const dueBanner = due.length ? `
     <div class="bg-alert/10 border border-alert/40 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
-        <p class="font-headline text-sm text-alert uppercase tracking-wide">⏰ Salaries due this month / رواتب مستحقة</p>
-        <p class="text-xs text-muted mt-1 truncate">${due.map((t) => `${escapeHtml(t.name)} ($${t.salary})`).join(" · ")} — الإجمالي: ${fmt.money(dueTotal)}</p>
+        <p class="font-headline text-sm text-alert uppercase tracking-wide">⏰ Salaries due / رواتب مستحقة</p>
+        <p class="text-xs text-muted mt-1" dir="rtl">${due.map((t) => `${escapeHtml(t.name)} (${fmt.money(salaryOwed(t, ledgerAll).amount)})`).join(" · ")} — الإجمالي بعد خصم السلف: ${fmt.money(dueTotal)}</p>
       </div>
-      <button id="payAllBtn" class="shrink-0 bg-primary text-black font-headline font-bold uppercase tracking-widest text-xs px-4 py-2.5 rounded-xl hover:bg-white active:scale-95 transition-all">🔁 Renew all / تجديد الكل</button>
+      <button id="payAllBtn" class="shrink-0 bg-primary text-black font-headline font-bold uppercase tracking-widest text-xs px-4 py-2.5 rounded-xl hover:bg-white active:scale-95 transition-all">دفع الكل / Pay all</button>
     </div>` : "";
+
+  const unpaid = unpaidBills(store.all("bills"), ledgerAll);
+  const owing = debtors(store.all("members"));
+  const debtTotal = owing.reduce((sum, m) => sum + Number(m.dueAmount), 0);
+  const balance = totals(ledgerAll).net;
+
+  // Change against the month before. For expenses, going up is the bad direction.
+  const change = (now, before, upIsGood) => {
+    const pct = changePct(now, before);
+    if (pct === null) return "";
+    const good = pct === 0 || (pct > 0) === upIsGood;
+    return `<p class="text-[11px] mt-1 ${good ? "text-primary" : "text-alert"}" dir="rtl"><span dir="ltr">${pct > 0 ? "+" : ""}${pct}%</span> عن الشهر السابق</p>`;
+  };
+  const bigBox = (icon, en, ar, value, border, color, note) => `
+    <div class="bg-surface cyber-border rounded-lg p-4 md:p-5 hover:bg-surface-hover transition-colors border-t-2 ${border}">
+      <p class="font-body font-semibold text-xs text-muted uppercase tracking-[1px] leading-tight flex flex-col gap-0.5">
+        <span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[15px]" style="font-variation-settings:'FILL' 1;">${icon}</span>${en}</span><span dir="rtl" class="font-arabic">${ar}</span>
+      </p>
+      <p class="font-display font-bold text-3xl md:text-4xl tabular-nums ${color} mt-2"><span dir="ltr">${fmt.money(value)}</span></p>
+      ${note}
+    </div>`;
+  const smallBox = (en, ar, value, color) => `
+    <div class="bg-surface-container rounded-lg p-3">
+      <p class="text-[10px] text-muted uppercase tracking-widest leading-tight">${en}<br/><span class="font-arabic normal-case">${ar}</span></p>
+      <p class="font-headline font-bold text-lg tabular-nums mt-1 ${color}"><span dir="ltr">${fmt.money(value)}</span></p>
+    </div>`;
+  const breakdown = (rows, total, bar) => rows.map(([key, amount]) => {
+    const pct = total > 0 ? Math.round((amount / total) * 100) : 0;
+    return `
+      <div>
+        <div class="flex justify-between gap-2 text-xs">
+          <span class="font-arabic">${escapeHtml(categoryName(key)[1])}</span>
+          <span class="tabular-nums" dir="ltr">${fmt.money(amount)} · ${pct}%</span>
+        </div>
+        <div class="h-1.5 rounded-full bg-surface-container-highest mt-1 overflow-hidden"><div class="h-full rounded-full ${bar}" style="width:${pct}%"></div></div>
+      </div>`;
+  }).join("") || `<p class="text-xs text-muted">لا يوجد هذا الشهر</p>`;
+
+  const history = monthlyHistory(ledgerAll, 6, ledgerOffset || 0);
+  const top = Math.max(1, ...history.flatMap((h) => [h.revenue, h.expenses]));
+  const column = (value, cls) => `<div class="w-3 rounded-t ${cls}" style="height:${value > 0 ? Math.max(2, (value / top) * 100) : 0}%"></div>`;
+  const action = (id, icon, label) => `
+    <button id="${id}" class="bg-surface-container-high border border-outline-variant text-muted hover:text-primary hover:border-primary px-4 min-h-[44px] rounded-xl transition-all active:scale-95 flex items-center gap-1.5 text-xs font-bold">
+      <span class="material-symbols-outlined">${icon}</span> ${label}
+    </button>`;
 
   screen.innerHTML = `
   ${dueBanner}
 
   <!-- Month selector -->
-  <div class="bg-surface-container cyber-border rounded-lg p-3 flex justify-between items-center gap-2 relative overflow-hidden">
-    <div class="absolute inset-0 bg-gradient-to-r from-primary/5 to-transparent pointer-events-none"></div>
-    <button id="ledPrev" class="p-2 text-muted hover:text-primary transition-colors active:scale-95 relative z-10"><span class="material-symbols-outlined">chevron_left</span></button>
-    <div class="flex items-center gap-2 relative z-10 min-w-0">
+  <div class="bg-surface-container cyber-border rounded-lg p-3 flex justify-between items-center gap-2">
+    <button id="ledPrev" aria-label="الشهر السابق / Previous month" class="p-2 text-muted hover:text-primary transition-colors active:scale-95"><span class="material-symbols-outlined">chevron_left</span></button>
+    <div class="flex items-center gap-2 min-w-0">
       <span class="material-symbols-outlined text-primary">calendar_month</span>
-      <select id="ledJump" class="bg-transparent border-none text-center font-headline font-bold tracking-widest focus:outline-none cursor-pointer max-w-[240px]">
+      <select id="ledJump" aria-label="الشهر / Month" class="bg-transparent border-none text-center font-headline font-bold tracking-widest focus:outline-none cursor-pointer max-w-[240px]">
         ${jumpOptions}
       </select>
-      <span class="hidden sm:flex flex-col leading-none">
-        <span class="text-primary text-xs font-bold">${monthLabel}</span>
-        <span class="font-arabic text-muted text-[10px] mt-0.5">${monthLabelAr}</span>
-      </span>
     </div>
-    <button id="ledNext" class="p-2 text-muted hover:text-primary transition-colors active:scale-95 relative z-10 ${(ledgerOffset || 0) >= 0 ? "invisible" : ""}"><span class="material-symbols-outlined">chevron_right</span></button>
+    <button id="ledNext" aria-label="الشهر التالي / Next month" class="p-2 text-muted hover:text-primary transition-colors active:scale-95 ${(ledgerOffset || 0) >= 0 ? "invisible" : ""}"><span class="material-symbols-outlined">chevron_right</span></button>
   </div>
 
   <!-- The three big boxes -->
+  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+    ${bigBox("trending_up", "Revenue", "الإيرادات", s.revenue, "border-t-primary/70", "text-primary", change(s.revenue, s.previous.revenue, true))}
+    ${bigBox("trending_down", "Expenses", "المصروفات", s.expenses, "border-t-alert/70", "text-alert", change(s.expenses, s.previous.expenses, false))}
+    ${bigBox("savings", "Net profit", "صافي الربح", s.net, "border-t-white/70", s.net >= 0 ? "text-white" : "text-alert", change(s.net, s.previous.net, true))}
+  </div>
   <div class="grid grid-cols-3 gap-3">
-    <div class="bg-surface cyber-border rounded-lg p-4 md:p-5 relative overflow-hidden group hover:bg-surface-hover transition-colors border-t-2 border-t-primary/70">
-      <p class="font-body font-semibold text-xs text-muted uppercase tracking-[1px] leading-tight flex flex-col gap-0.5">
-        <span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[15px]" style="font-variation-settings:'FILL' 1;">trending_up</span>Revenue</span><span dir="rtl" class="font-arabic">الإيرادات</span>
-      </p>
-      <p class="font-display font-bold text-3xl md:text-4xl tabular-nums text-primary mt-2" dir="ltr">${fmt.money(revenue)}</p>
-    </div>
-    <div class="bg-surface cyber-border rounded-lg p-4 md:p-5 relative overflow-hidden group hover:bg-surface-hover transition-colors border-t-2 border-t-alert/70">
-      <p class="font-body font-semibold text-xs text-muted uppercase tracking-[1px] leading-tight flex flex-col gap-0.5">
-        <span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[15px]" style="font-variation-settings:'FILL' 1;">trending_down</span>Expenses</span><span dir="rtl" class="font-arabic">المصروفات</span>
-      </p>
-      <p class="font-display font-bold text-3xl md:text-4xl tabular-nums text-alert mt-2" dir="ltr">${fmt.money(expenses)}</p>
-    </div>
-    <div class="bg-surface cyber-border rounded-lg p-4 md:p-5 relative overflow-hidden group hover:bg-surface-hover transition-colors border-t-2 border-t-white/70">
-      <p class="font-body font-semibold text-xs text-muted uppercase tracking-[1px] leading-tight flex flex-col gap-0.5">
-        <span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[15px]" style="font-variation-settings:'FILL' 1;">savings</span>Profit</span><span dir="rtl" class="font-arabic">صافي الربح</span>
-      </p>
-      <p class="font-display font-bold text-3xl md:text-4xl tabular-nums ${profit >= 0 ? "text-white" : "text-alert"} mt-2" dir="ltr">${fmt.money(profit)}</p>
-    </div>
+    ${smallBox("Balance", "رصيد كل الحركات", balance, balance >= 0 ? "text-white" : "text-alert")}
+    ${smallBox("Debts", "ديون على الأعضاء", debtTotal, debtTotal > 0 ? "text-accent" : "text-white")}
+    ${smallBox("Year net", `صافي ${base.getFullYear()}`, s.year.net, s.year.net >= 0 ? "text-white" : "text-alert")}
   </div>
 
   <!-- Quick actions -->
@@ -2170,24 +2280,81 @@ function viewLedger() {
     <button id="addTxBtn" class="flex-1 min-w-[140px] bg-primary text-black font-headline font-bold uppercase tracking-widest text-sm px-5 py-3 rounded-xl hover:bg-white active:scale-95 transition-all flex items-center justify-center gap-2">
       <span class="material-symbols-outlined text-[20px]" style="font-variation-settings:'FILL' 1;">add_card</span> NEW / <span class="font-arabic normal-case">حركة جديدة</span>
     </button>
-    <button id="pricesBtn" title="Plan prices / أسعار الباقات" class="bg-surface-container-high border border-outline-variant text-muted hover:text-primary hover:border-primary px-4 min-h-[44px] rounded-xl transition-all active:scale-95 flex items-center gap-1.5 text-xs font-bold">
-      <span class="material-symbols-outlined">sell</span> الأسعار
-    </button>
-    <button id="reportsBtn" title="Monthly reports" class="bg-surface-container-high border border-outline-variant text-muted hover:text-primary hover:border-primary px-4 min-h-[44px] rounded-xl transition-all active:scale-95 flex items-center gap-1.5 text-xs font-bold">
-      <span class="material-symbols-outlined">insights</span> التقارير
-    </button>
+    ${action("billsBtn", "event_repeat", "مصاريف ثابتة")}
+    ${action("pricesBtn", "sell", "الأسعار")}
+    ${action("reportsBtn", "insights", "التقارير")}
+    ${action("printMonthBtn", "print", "طباعة")}
   </div>
 
-  <!-- Live Transaction Feed -->
+  ${unpaid.length ? `
+  <section class="bg-surface cyber-border rounded-lg p-4 flex flex-col gap-2" dir="rtl">
+    <h3 class="font-headline font-bold text-sm">🧾 مصاريف ثابتة لم تُدفع هذا الشهر</h3>
+    ${unpaid.map((b) => `
+      <div class="flex items-center justify-between gap-3 border-t border-outline-variant/50 pt-2">
+        <div class="min-w-0">
+          <p class="text-sm truncate">${escapeHtml(b.name)} — <span class="tabular-nums" dir="ltr">${fmt.money(b.amount)}</span></p>
+          <p class="text-[11px] ${b.overdue ? "text-alert" : "text-muted"}">${b.overdue ? "متأخر منذ" : "يستحق"} ${fmt.date(b.dueAt)}</p>
+        </div>
+        <button data-pay-bill="${escapeHtml(b.id)}" class="btn-secondary text-xs px-4 py-2 shrink-0">دفع</button>
+      </div>`).join("")}
+  </section>` : ""}
+
+  ${owing.length ? `
+  <section class="bg-surface cyber-border rounded-lg p-4 flex flex-col gap-2" dir="rtl">
+    <h3 class="font-headline font-bold text-sm">💳 ديون على الأعضاء (${owing.length})</h3>
+    <div class="flex flex-col gap-2 max-h-[260px] overflow-y-auto">
+    ${owing.map((m) => `
+      <div class="flex items-center justify-between gap-3 border-t border-outline-variant/50 pt-2">
+        <div class="min-w-0">
+          <p class="text-sm truncate">${escapeHtml(m.name)}</p>
+          <p class="text-[11px] text-accent tabular-nums"><span dir="ltr">${fmt.money(m.dueAmount)}</span></p>
+        </div>
+        <button data-collect="${escapeHtml(m.id)}" class="btn-secondary text-xs px-4 py-2 shrink-0">تحصيل</button>
+      </div>`).join("")}
+    </div>
+  </section>` : ""}
+
+  <!-- Last six months -->
+  <section class="bg-surface cyber-border rounded-lg p-4" dir="rtl">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h3 class="font-headline font-bold text-sm">مقارنة آخر 6 شهور</h3>
+      <p class="text-[11px] text-muted flex gap-3"><span><span class="inline-block w-2 h-2 rounded-sm bg-primary"></span> إيرادات</span><span><span class="inline-block w-2 h-2 rounded-sm bg-alert"></span> مصروفات</span><span>الرقم = الصافي</span></p>
+    </div>
+    <div class="grid grid-cols-6 gap-2 mt-4" dir="ltr">
+      ${history.map((h) => `
+        <div class="text-center min-w-0" title="+${fmt.money(h.revenue)} / -${fmt.money(h.expenses)}">
+          <div class="h-24 flex items-end justify-center gap-1">${column(h.revenue, "bg-primary")}${column(h.expenses, "bg-alert")}</div>
+          <p class="text-[10px] text-muted mt-1">${new Date(h.start).getMonth() + 1}/${String(new Date(h.start).getFullYear()).slice(2)}</p>
+          <p class="text-[10px] tabular-nums truncate ${h.net >= 0 ? "text-white" : "text-alert"}">${fmt.money(Math.round(h.net))}</p>
+        </div>`).join("")}
+    </div>
+  </section>
+
+  <!-- Where the money comes from and goes -->
+  <div class="grid grid-cols-1 md:grid-cols-3 gap-3" dir="rtl">
+    <section class="bg-surface cyber-border rounded-lg p-4 flex flex-col gap-3">
+      <h3 class="font-headline font-bold text-sm">مصادر الإيرادات</h3>${breakdown(s.revenueBy, s.revenue, "bg-primary")}
+    </section>
+    <section class="bg-surface cyber-border rounded-lg p-4 flex flex-col gap-3">
+      <h3 class="font-headline font-bold text-sm">توزيع المصاريف</h3>${breakdown(s.expenseBy, s.expenses, "bg-alert")}
+    </section>
+    <section class="bg-surface cyber-border rounded-lg p-4 flex flex-col gap-2">
+      <h3 class="font-headline font-bold text-sm">الصافي حسب طريقة الدفع</h3>
+      ${s.methodBy.map(([key, amount]) => `
+        <div class="flex justify-between text-xs"><span class="font-arabic">${METHODS[key] || "غير محدد"}</span><span class="tabular-nums" dir="ltr">${fmt.money(amount)}</span></div>`).join("") || `<p class="text-xs text-muted">لا يوجد هذا الشهر</p>`}
+    </section>
+  </div>
+
+  <!-- Transactions -->
   <section class="flex flex-col gap-2">
-    <h3 class="font-headline font-bold uppercase tracking-tight text-sm px-1">Live Ledger <br/><span class="arabic-sub text-muted inline-block">حركات الشهر المحدد — كل داخلة وخارجة</span></h3>
+    <h3 class="font-headline font-bold uppercase tracking-tight text-sm px-1">Live Ledger <br/><span class="arabic-sub text-muted inline-block">حركات الشهر المحدد — اضغط أي حركة لتعديلها أو حذفها</span></h3>
 
     <!-- Filter chips + search (Ledger v2) -->
     <div class="flex flex-wrap items-center gap-2">
       <button type="button" class="dp-chip ${ledgerFilter === "all" ? "dp-chip-active" : ""}" data-ledger-filter="all">All / الكل</button>
       <button type="button" class="dp-chip ${ledgerFilter === "revenue" ? "dp-chip-active" : ""}" data-ledger-filter="revenue">Income / إيرادات</button>
       <button type="button" class="dp-chip ${ledgerFilter === "expense" ? "dp-chip-active" : ""}" data-ledger-filter="expense">Expenses / مصاريف</button>
-      <input id="ledSearch" class="dp-field flex-1 min-w-[170px]" placeholder="🔍 بحث بالبيان / Search…" value="${escapeHtml(ledgerQuery)}" />
+      <input id="ledSearch" class="dp-field flex-1 min-w-[170px]" placeholder="🔍 بحث بالبيان أو التصنيف / Search…" value="${escapeHtml(ledgerQuery)}" />
     </div>
 
     <!-- Transactions table (filtered) -->
@@ -2208,9 +2375,9 @@ function viewLedger() {
         </table>
       </div>
       <div class="dp-total-row" dir="rtl">
-        <span><span class="text-primary font-bold" dir="ltr">+${fmt.money(fIn)}</span> <span class="font-arabic">داخلة</span> / In</span>
-        <span><span class="text-alert font-bold" dir="ltr">-${fmt.money(fOut)}</span> <span class="font-arabic">خارجة</span> / Out</span>
-        <span><span class="${fNet >= 0 ? "text-white" : "text-alert"} font-bold" dir="ltr">${fNet >= 0 ? "+" : "-"}${fmt.money(Math.abs(fNet))}</span> <span class="font-arabic">الصافي</span> / Net</span>
+        <span><span class="text-primary font-bold" dir="ltr">+${fmt.money(f.revenue)}</span> <span class="font-arabic">داخلة</span> / In</span>
+        <span><span class="text-alert font-bold" dir="ltr">-${fmt.money(f.expenses)}</span> <span class="font-arabic">خارجة</span> / Out</span>
+        <span><span class="${f.net >= 0 ? "text-white" : "text-alert"} font-bold" dir="ltr">${f.net >= 0 ? "+" : ""}${fmt.money(f.net)}</span> <span class="font-arabic">الصافي</span> / Net</span>
       </div>
       <div class="border-t border-outline-variant/50 px-4 py-2.5 flex flex-col items-center gap-2">
         <p class="text-[11px] text-muted font-label tracking-wide">${filtered.length} من ${ledger.length} حركة / ${filtered.length} of ${ledger.length} entries</p>
@@ -2222,56 +2389,154 @@ function viewLedger() {
   $("#ledPrev").onclick = () => { ledgerOffset = (ledgerOffset || 0) - 1; ledgerShown = 15; viewLedger(); };
   $("#ledNext").onclick = () => { ledgerOffset = Math.min(0, (ledgerOffset || 0) + 1); ledgerShown = 15; viewLedger(); };
   $("#ledJump").onchange = (e) => { ledgerOffset = Number(e.target.value); ledgerShown = 15; viewLedger(); };
-  $("#addTxBtn").onclick = openTxModal;
+  $("#addTxBtn").onclick = () => openTxModal();
+  $("#billsBtn").onclick = openBillsModal;
   $("#pricesBtn").onclick = () => openPlanPrices();
   $("#reportsBtn").onclick = () => show("reports");
-  $("#payAllBtn")?.addEventListener("click", () => {
-    due.forEach((t) => payTrainer(t, { silent: true }));
-    showToast(`✅ Paid ${due.length} salaries — ${fmt.money(dueTotal)} / تم دفع الرواتب`);
+  $("#printMonthBtn").onclick = () => printMonthlyReport(ledgerOffset || 0);
+  $("#payAllBtn")?.addEventListener("click", async () => {
+    const ok = await confirmDialog({
+      titleEn: `Pay ${due.length} salaries — ${fmt.money(dueTotal)}?`,
+      titleAr: `تسجيل دفع ${due.length} راتب بقيمة ${fmt.money(dueTotal)}؟`,
+    });
+    if (ok && due.filter((t) => payTrainer(t, { silent: true })).length) {
+      showToast(`Paid ${due.length} salaries — ${fmt.money(dueTotal)} / تم دفع الرواتب`);
+    }
   });
+  screen.querySelectorAll("[data-pay-bill]").forEach((b) => {
+    b.onclick = () => {
+      const bill = store.get("bills", b.dataset.payBill);
+      if (bill) openTxModal(null, { type: "expense", amount: bill.amount, description: bill.name, category: bill.category, billId: bill.id });
+    };
+  });
+  screen.querySelectorAll("[data-collect]").forEach((b) => { b.onclick = () => openCollectModal(b.dataset.collect); });
+  screen.querySelectorAll("[data-tx]").forEach((r) => { r.onclick = () => openTxModal(r.dataset.tx); });
 
   // Filter chips / search / show-more (Ledger v2 table)
   screen.querySelectorAll("[data-ledger-filter]").forEach((b) => {
     b.onclick = () => { ledgerFilter = b.dataset.ledgerFilter; ledgerShown = 15; viewLedger(); };
   });
-  const ledSearch = $("#ledSearch");
-  if (ledSearch) {
-    ledSearch.oninput = (e) => {
-      ledgerQuery = e.target.value;
-      viewLedger();
-      // The re-render replaced the input — restore focus + caret so typing flows
-      const again = $("#ledSearch");
-      if (again) {
-        again.focus();
-        const end = again.value.length;
-        try { again.setSelectionRange(end, end); } catch { /* ignore */ }
-      }
-    };
-  }
+  $("#ledSearch").oninput = (e) => {
+    ledgerQuery = e.target.value;
+    viewLedger();
+    // The re-render replaced the input — restore focus + caret so typing flows
+    const again = $("#ledSearch");
+    again.focus();
+    again.setSelectionRange(again.value.length, again.value.length);
+  };
   const ledMore = $("#ledMore");
   if (ledMore) ledMore.onclick = () => { ledgerShown += 15; viewLedger(); };
 }
+
+const FIELD_LABEL = "text-[10px] uppercase tracking-widest text-muted font-headline";
+const roundMoney = (n) => Math.round(n * 100) / 100;
+const isoDay = (ts) => new Date(ts).toLocaleDateString("en-CA");
+// A row dated today keeps the time of day; any other day gets noon.
+const dayToTs = (day) => (day === isoDay(Date.now()) ? Date.now() : new Date(`${day}T12:00:00`).getTime());
+function methodOptions(selected = "cash") {
+  return Object.entries(METHODS)
+    .map(([key, ar]) => `<option value="${key}" ${key === selected ? "selected" : ""}>${ar}</option>`).join("");
+}
+
+// A member pays (part of) what they owe.
+function openCollectModal(memberId) {
+  const m = store.get("members", memberId);
+  if (!m) return;
+  const owed = Number(m.dueAmount) || 0;
+  const mod = openModal(`
+    <h3 class="font-headline font-bold text-lg mb-1">💳 تحصيل دين — ${escapeHtml(m.name)}</h3>
+    <p class="text-muted text-sm mb-5" dir="rtl">المتبقي عليه: <b class="text-accent" dir="ltr">${fmt.money(owed)}</b></p>
+    <form id="collectForm" class="flex flex-col gap-3">
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="${FIELD_LABEL}">المبلغ المدفوع ($)</label>
+          <input name="amount" type="number" min="0.01" max="${owed}" step="any" value="${owed}" required class="dp-field mt-1" dir="ltr"/></div>
+        <div><label class="${FIELD_LABEL}">طريقة الدفع</label><select name="method" class="dp-field mt-1">${methodOptions()}</select></div>
+      </div>
+      <button type="submit" class="btn-primary">تسجيل الدفعة / Save</button>
+    </form>`);
+  $("#collectForm", mod.el).addEventListener("submit", (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const amount = Number(fd.get("amount"));
+    if (!(amount > 0) || amount > owed) return;
+    if (!store.update("members", memberId, { dueAmount: roundMoney(owed - amount) })) return; // access gate opened
+    store.insert("ledger", {
+      type: "revenue", amount, description: `Debt payment: ${m.name} / سداد دين: ${m.name}`, category: "subscriptions",
+      method: fd.get("method"), memberId, debt: true, ...(m.trainerId ? { trainerId: m.trainerId } : {}), date: Date.now(),
+    });
+    mod.close();
+    showToast("Payment saved / تم تسجيل الدفعة");
+  });
+}
+
+// Rent, electricity, internet… The page reminds the owner until each is paid.
+function openBillsModal() {
+  const bills = store.all("bills");
+  const cats = Object.keys(CATEGORIES.expense).filter((c) => !AUTO_CATEGORIES.includes(c));
+  const mod = openModal(`
+    <h3 class="font-headline font-bold text-lg mb-1">🧾 مصاريف ثابتة كل شهر</h3>
+    <p class="text-muted text-sm mb-5" dir="rtl">مثل الإيجار والكهرباء. التطبيق يذكّرك فيها كل شهر حتى تدفعها.</p>
+    <div class="flex flex-col gap-2 mb-5" dir="rtl">
+      ${bills.length ? bills.map((b) => `
+        <div class="flex items-center justify-between gap-3 bg-surface-container rounded-xl p-3">
+          <div class="min-w-0"><p class="text-sm truncate">${escapeHtml(b.name)}</p>
+            <p class="text-[11px] text-muted"><span dir="ltr">${fmt.money(b.amount)}</span> · ${escapeHtml(categoryName(b.category)[1])} · يوم ${Number(b.day) || 1}</p></div>
+          <button data-del-bill="${escapeHtml(b.id)}" aria-label="حذف / Delete" class="w-10 h-10 shrink-0 flex items-center justify-center text-muted hover:text-alert"><span class="material-symbols-outlined text-lg">delete</span></button>
+        </div>`).join("") : `<p class="text-xs text-muted text-center py-2">ما في مصاريف ثابتة بعد</p>`}
+    </div>
+    <form id="billForm" class="flex flex-col gap-3" dir="rtl">
+      <div><label class="${FIELD_LABEL}">الاسم</label><input name="name" required maxlength="60" class="dp-field mt-1" placeholder="إيجار النادي" /></div>
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="${FIELD_LABEL}">المبلغ ($)</label><input name="amount" type="number" min="0.01" step="any" required class="dp-field mt-1" dir="ltr"/></div>
+        <div><label class="${FIELD_LABEL}">يوم الدفع</label><input name="day" type="number" min="1" max="31" value="1" required class="dp-field mt-1" dir="ltr"/></div>
+      </div>
+      <div><label class="${FIELD_LABEL}">التصنيف</label><select name="category" class="dp-field mt-1">${cats.map((c) => `<option value="${c}">${categoryName(c)[1]}</option>`).join("")}</select></div>
+      <button type="submit" class="btn-primary">إضافة / Add</button>
+    </form>`);
+  $("#billForm", mod.el).addEventListener("submit", (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const name = String(fd.get("name")).trim();
+    if (!name) return;
+    if (!store.insert("bills", { name, amount: Number(fd.get("amount")), day: Number(fd.get("day")) || 1, category: fd.get("category") })) return;
+    mod.close();
+    openBillsModal();
+  });
+  mod.el.querySelectorAll("[data-del-bill]").forEach((b) => {
+    b.onclick = async () => {
+      mod.close();
+      const ok = await confirmDialog({ titleEn: "Delete this monthly bill?", titleAr: "حذف المصروف الثابت؟ الدفعات المسجلة سابقاً تبقى في السجل", confirmText: "Delete", danger: true });
+      if (ok) store.remove("bills", b.dataset.delBill);
+      openBillsModal();
+    };
+  });
+}
+
 // ---- Trainers: pay / CRUD / monthly reminders ----
 function payTrainer(t, { silent = false } = {}) {
   if (t.contractEnd && Date.now() > t.contractEnd) {
-    showToast("⛔ Contract ended — extend it first via Edit / انتهى عقده، عدّل تاريخ النهاية أولاً", "err");
-    return;
+    showToast("Contract ended — extend it first via Edit / انتهى عقده، عدّل تاريخ النهاية أولاً", "err");
+    return false;
   }
-  const amount = Number(t.salary || 0);
+  // Advances were already paid out, so they come off the salary.
+  const { amount, advances, carry } = salaryOwed(t, store.all("ledger"));
+  const now = Date.now();
+  if (!store.update("trainers", t.id, { lastPaidAt: now, advanceCarry: carry })) return false; // access gate opened
   if (amount > 0) {
     store.insert("ledger", {
       type: "expense",
       amount,
       description: `Salary: ${t.name} / راتب: ${t.name}`,
       category: "salary",
+      method: "cash",
       trainerId: t.id,
-      date: Date.now(),
+      date: now,
+      paidAt: now, prevPaidAt: t.lastPaidAt ?? null, prevCarry: Number(t.advanceCarry) || 0, // to undo it on delete
     });
   }
-  store.update("trainers", t.id, { lastPaidAt: Date.now() });
-  if (!silent) showToast(`🔁 Renewed ${t.name} — ${fmt.money(amount)} deducted to Ledger / تم تجديد الراتب وخصمه بالمالية`);
+  if (!silent) showToast(`${t.name}: ${fmt.money(amount)} — تم دفع الراتب${advances > 0 ? " بعد خصم السلف" : ""}`);
+  return true;
 }
-
 
 // Full trainer file: work dates + dedicated payment history + advances (سلف)
 function openTrainerDetails(id) {
@@ -2290,11 +2555,7 @@ function openTrainerDetails(id) {
   const tookThisMonth = thisMonth.reduce((s, p) => s + Number(p.amount || 0), 0);
   const st = trainerStatus(t);
   const paidThisMonth = thisMonth.some((l) => l.category === "salary") || (t.lastPaidAt && t.lastPaidAt >= mStart.getTime());
-  const salaryNum = Number(t.salary || 0);
-  // What's still owed out of THIS month's salary: salary minus everything he
-  // already took this month (salary payment + advances). Negative = he's in
-  // advance over his salary.
-  const remainingDue = salaryNum - tookThisMonth;
+  const owed = salaryOwed(t, ledger); // the next payment, advances taken off
   const lastAdvance = advances[0] || null;
   const lastSalary = salaries[0] || null;
 
@@ -2311,9 +2572,9 @@ function openTrainerDetails(id) {
         <div>
           <p class="font-headline font-bold text-sm ${paidThisMonth ? "text-primary" : "text-alert"}">${paidThisMonth ? "✅ اتدفع له هذا الشهر" : "⏰ لسا ما اتدفع له هذا الشهر"}</p>
           <p class="text-xs text-muted mt-1">أخد هذا الشهر: <b class="text-on-surface" dir="ltr">${fmt.money(tookThisMonth)}</b> ${st.until ? ` • الدفعة الجاية: ${fmt.date(st.until, currentLang())}` : ""}</p>
-          <p class="text-xs mt-1 ${remainingDue < 0 ? "text-accent" : "text-muted"}">${remainingDue < 0
-            ? `⚠️ أخد زيادة عن راتبه بـ <b dir="ltr">${fmt.money(-remainingDue)}</b>`
-            : `ضايل له من راتب هذا الشهر: <b class="text-primary" dir="ltr">${fmt.money(remainingDue)}</b>`}</p>
+          <p class="text-xs mt-1 ${owed.carry > 0 ? "text-accent" : "text-muted"}">${owed.carry > 0
+            ? `⚠️ سلفه أكثر من راتبه بـ <b dir="ltr">${fmt.money(owed.carry)}</b> — تُخصم من الراتب اللي بعده`
+            : `الراتب الجاي بعد خصم السلف: <b class="text-primary" dir="ltr">${fmt.money(owed.amount)}</b>`}</p>
         </div>
         ${!paidThisMonth ? `<button id="payNowBtn" class="bg-primary text-black text-xs font-bold px-3 py-2 rounded-lg active:scale-95">ادفع الآن 💵</button>` : ""}
       </div>
@@ -2337,6 +2598,8 @@ function openTrainerDetails(id) {
         <p class="font-headline text-alert" dir="ltr">${fmt.money(totalPaid)}</p>
       </div>
     </div>
+
+    ${trainerPortalOn() ? trainerPortalBox(t, trainerStats(id, store.all("members"), ledger)) : ""}
 
     <!-- Record an advance -->
     <form id="advanceForm" class="flex gap-2 mb-6">
@@ -2364,6 +2627,9 @@ function openTrainerDetails(id) {
 
     ${t.phone ? `<p class="text-xs text-muted mt-4" dir="ltr">📞 ${escapeHtml(t.phone)}</p>` : ""}`);
 
+  mod.el.querySelectorAll("[data-portal]").forEach((b) => {
+    b.onclick = async () => { await trainerLinkAction(b.dataset.portal, id, b); mod.close(); };
+  });
   mod.el.querySelector("#payNowBtn")?.addEventListener("click", () => { payTrainer(t); mod.close(); });
   mod.el.querySelector("#advanceForm").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -2374,6 +2640,7 @@ function openTrainerDetails(id) {
       amount,
       description: `Advance: ${t.name} / سلفة: ${t.name}`,
       category: "advance",
+      method: "cash",
       trainerId: t.id,
       date: Date.now(),
     });
@@ -2381,6 +2648,75 @@ function openTrainerDetails(id) {
     mod.close();
     openTrainerDetails(id); // reopen with fresh numbers
   });
+}
+
+// ---- Trainers' page (trainer.html): optional, off until the owner turns it on ----
+const TRAINER_PAGE = "https://ibrheamkhalaf88-collab.github.io/GymOS/trainer.html";
+function trainerPortalOn() { return store.setting("trainerPortal") === true; }
+
+function setTrainerPortal(on) {
+  if (on && !store.syncStatus().enabled) {
+    showToast("فعّل المزامنة السحابية أولاً — صفحة المدربين بتشتغل من خلالها", "err");
+    return false;
+  }
+  // The trainers' page needs the prices and the name, which may so far be on this device only.
+  if (on && !store.setting("prices") && !savePlanPrices(planPrices())) return false; // access gate opened
+  if (on && store.setting("gymName") == null) store.saveSetting("gymName", (localStorage.getItem("dp_gym_name") || "").trim());
+  if (!store.saveSetting("trainerPortal", on)) return false; // access gate opened
+  showToast(on ? "صفحة المدربين شغّالة — افتح ملف أي مدرب وابعتله رابطه" : "توقفت صفحة المدربين — كل الروابط ما عادت تفتح");
+  return true;
+}
+
+function trainerPortalBox(t, stats) {
+  return `
+    <div class="bg-surface-container rounded-xl p-4 mb-6" dir="rtl">
+      <div class="grid grid-cols-3 gap-2 text-center">
+        <div><p class="font-display text-2xl font-bold text-primary">${stats.month}</p><p class="text-[11px] text-muted">سجّل هذا الشهر</p></div>
+        <div><p class="font-display text-2xl font-bold">${stats.total}</p><p class="text-[11px] text-muted">كل متدربيه</p></div>
+        <div><p class="font-display text-2xl font-bold" dir="ltr">${fmt.money(stats.revenueMonth)}</p><p class="text-[11px] text-muted">دخل الشهر منهم</p></div>
+      </div>
+      ${stats.members.length ? `<div class="mt-3 max-h-[140px] overflow-y-auto flex flex-col gap-1">${stats.members.map((m) => `
+        <p class="text-xs flex justify-between gap-2"><span class="truncate">${escapeHtml(m.name)}</span><span class="text-muted shrink-0">${i18n.t.statuses[effStatus(m)] || ""} · ${fmt.date(m.createdAt)}</span></p>`).join("")}</div>` : ""}
+      <div class="flex flex-wrap gap-2 mt-4">
+        <button type="button" data-portal="copy" class="btn-primary text-xs px-3 py-2 flex-1">📋 نسخ رابطه</button>
+        ${waDigits(t.phone) ? `<button type="button" data-portal="whatsapp" class="btn-secondary text-xs px-3 py-2 flex-1">💬 إرسال واتساب</button>` : ""}
+        ${t.portalKey ? `<button type="button" data-portal="revoke" class="btn-alert text-xs px-3 py-2 flex-1">إيقاف رابطه</button>` : ""}
+      </div>
+    </div>`;
+}
+
+async function trainerLinkAction(action, id, btn) {
+  if (action === "revoke") {
+    const ok = await confirmDialog({ titleEn: "Stop this trainer's link?", titleAr: "إيقاف رابط المدرب؟ ما رح يفتح عنده بعد الآن، وبتقدر تعمل رابط جديد بأي وقت", danger: true });
+    if (ok && store.update("trainers", id, { portalKey: null })) showToast("توقف الرابط");
+    return;
+  }
+  const t = store.get("trainers", id);
+  if (!t) return;
+  // Opened now, while the click still counts; a window opened after the wait is blocked.
+  const wa = action === "whatsapp" ? window.open("", "_blank") : null;
+  btn.disabled = true;
+  try {
+    if (!t.portalKey && !store.update("trainers", id, { portalKey: `${uid("k")}${uid("k")}` })) { wa?.close(); return; }
+    await store.syncNow(); // the server can only make a link for a trainer it knows
+    const { codesDb } = await import("./db.js");
+    const res = await codesDb.trainerLink(id);
+    if (!res.ok) {
+      wa?.close();
+      showToast(res.error === "SYNC_REQUIRED" ? "المزامنة متوقفة لهذا الحساب — تواصل مع الدعم لتفعيلها"
+        : "ما قدرنا نجهّز الرابط — تأكد من الإنترنت وحاول مرة ثانية", "err", 4500);
+      return;
+    }
+    const page = isNativeApp() || !location.protocol.startsWith("http") ? TRAINER_PAGE : new URL("trainer.html", location.href.split(/[?#]/)[0]).href;
+    const link = `${page}#${res.token}`;
+    if (wa) {
+      const text = `مرحباً ${t.name}، هذا رابطك الخاص في ${gymName()}. لا تشاركه مع حدا:\n${link}`;
+      wa.location.href = `https://wa.me/${waDigits(t.phone)}?text=${encodeURIComponent(text)}`;
+      return;
+    }
+    try { await navigator.clipboard.writeText(link); showToast("تم نسخ الرابط — ابعته للمدرب"); }
+    catch { window.prompt("انسخ الرابط / Copy the link", link); }
+  } finally { btn.disabled = false; }
 }
 
 function openTrainerForm(id = null) {
@@ -2465,65 +2801,18 @@ function openSalaryModal() {
       amount: Number(fd.get("amount")),
       description: `Salary: ${name} / راتب: ${name}`,
       category: "salary",
+      method: "cash",
       date: Date.now(),
     });
     mod.close();
     showToast("Salary logged / تم تسجيل الراتب");
   });
 }
-function txRow(l) {
-  const isIn = l.type === "revenue";
-  const isPOS = isIn && (l.category === "pos" || l.category === "other-income");
-  const failed = !isIn && l.category === "failed";
-
-  let circle, amountCls, rowBorder = "";
-  if (isPOS) {
-    circle = `bg-white/10 text-frost-fixed-dim border border-outline`;
-    amountCls = "text-white";
-  } else if (isIn) {
-    circle = `bg-primary/20 text-primary border border-primary/30`;
-    amountCls = "text-primary";
-  } else {
-    circle = `bg-error/20 text-error border border-error/30`;
-    amountCls = "text-error";
-    if (failed) rowBorder = "border-l-2 !border-l-error";
-  }
-  const icon = isIn ? (isPOS ? "storefront" : "check_circle") : "credit_card_off";
-
-  return `
-  <div class="p-4 flex items-center justify-between hover:bg-surface-container-high transition-colors active:scale-[0.98] ${rowBorder}">
-    <div class="flex items-center gap-3 min-w-0">
-      <div class="w-10 h-10 rounded-full flex items-center justify-center shrink-0 border ${circle}">
-        <span class="material-symbols-outlined" style="font-variation-settings:'FILL' 1;">${icon}</span>
-      </div>
-      <div class="min-w-0">
-        <p class="font-headline text-sm text-on-surface uppercase tracking-wide truncate">${escapeHtml(l.description)}</p>
-        <p class="font-body text-xs text-muted">TXN-${String(l.id).slice(-4)} • ${fmt.timeAgo(l.date, currentLang())}</p>
-      </div>
-    </div>
-    <p class="font-headline text-lg tabular-nums shrink-0 ${amountCls}" dir="ltr">${isIn ? "+" : "-"}$${nf.format(Math.abs(l.amount))}</p>
-  </div>`;
-}
-
-// ---- Ledger v2 table row (used only by viewLedger) — txRow above is kept untouched ----
-// Category → [EN, AR] label map for the badge pill
-const TXN_CATS = {
-  subscriptions: ["Sub", "اشتراكات"],
-  salary: ["Salary", "راتب"],
-  advance: ["Advance", "سلفة"],
-  maintenance: ["Maintenance", "صيانة"],
-  pos: ["POS", "بيع"],
-  "other-income": ["Other-in", "دخل آخر"],
-  "other-expense": ["Other-exp", "مصروف آخر"],
-  failed: ["Failed", "فشل دفع"],
-};
-
 function txRowTable(l) {
   const isIn = l.type === "revenue";
   const isPOS = isIn && (l.category === "pos" || l.category === "other-income");
   // POS sales + failed payments read as neutral (muted), not income/expense
   const muted = l.category === "pos" || l.category === "failed";
-  const cat = TXN_CATS[l.category];
   const badgeCls = muted ? "badge-muted" : isIn ? "badge-volt" : "badge-alert";
 
   // Type pill: volt pip = in, alert pip = out, frost pip = POS sale
@@ -2532,12 +2821,12 @@ function txRowTable(l) {
   const typeLabel = isPOS ? "بيع / POS" : isIn ? "داخلة / In" : "خارجة / Out";
 
   return `
-  <tr>
+  <tr data-tx="${escapeHtml(l.id)}" class="cursor-pointer">
     <td>
       <p class="font-headline text-sm text-on-surface uppercase tracking-wide truncate max-w-[220px]" title="${escapeHtml(l.description)}">${escapeHtml(l.description)}</p>
       <p class="sm:hidden text-[11px] text-muted mt-0.5" dir="ltr" style="text-align:start">${fmt.date(l.date, currentLang())}</p>
     </td>
-    <td class="dp-hide-sm"><span class="badge ${badgeCls}">${cat ? `${cat[0]} / ${cat[1]}` : escapeHtml(l.category || "—")}</span></td>
+    <td class="dp-hide-sm"><span class="badge ${badgeCls}">${escapeHtml(categoryName(l.category)[1])}</span></td>
     <td class="dp-hide-sm whitespace-nowrap">
       <p class="text-xs text-on-surface/80">${fmt.date(l.date, currentLang())}</p>
       <p class="text-[10px] text-muted mt-0.5">${fmt.timeAgo(l.date, currentLang())}</p>
@@ -2549,42 +2838,86 @@ function txRowTable(l) {
   </tr>`;
 }
 
-function openTxModal() {
+// Add a transaction, or edit/delete the one with this id. `preset` fills a new one.
+function openTxModal(id = null, preset = {}) {
   const t = i18n.t;
+  const row = id ? store.get("ledger", id) : null;
+  if (id && !row) return;
+  const cur = row || { type: "revenue", method: "cash", date: Date.now(), ...preset };
+  // These amounts also live on the trainer or the member; changing only this side
+  // would leave the two disagreeing. Deleting undoes both, then record it again.
+  const linked = !!row && (row.debt || (row.trainerId && AUTO_CATEGORIES.includes(row.category)));
+  const catOptions = (type) => {
+    const keys = Object.keys(CATEGORIES[type]).filter((c) => !AUTO_CATEGORIES.includes(c) || c === cur.category);
+    if (cur.type === type && cur.category && !keys.includes(cur.category)) keys.push(cur.category);
+    return keys.map((c) => `<option value="${escapeHtml(c)}" ${c === cur.category ? "selected" : ""}>${escapeHtml(categoryName(c)[1])}</option>`).join("");
+  };
   const mod = openModal(`
-    <h3 class="font-headline font-bold uppercase tracking-tight text-lg mb-1">${t.addTransaction}</h3>
-    <p class="font-arabic text-muted text-sm mb-5" dir="rtl">تسجيل إيراد أو مصروف</p>
+    <h3 class="font-headline font-bold uppercase tracking-tight text-lg mb-1">${row ? "تعديل حركة / Edit" : t.addTransaction}</h3>
+    <p class="font-arabic text-muted text-sm mb-5" dir="rtl">${linked ? "المبلغ مرتبط بحساب المدرب أو العضو: لتغييره احذف الحركة وسجّلها من جديد" : "تسجيل إيراد أو مصروف"}</p>
     <form id="txForm" class="flex flex-col gap-3">
       <div class="grid grid-cols-2 gap-3">
-        <div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">${t.type}</label>
-          <select name="type" class="dp-field mt-1">
-            <option value="revenue">${t.revenue}</option>
-            <option value="expense">${t.expense}</option>
+        <div><label class="${FIELD_LABEL}">${t.type}</label>
+          <select name="type" class="dp-field mt-1" ${linked || cur.billId ? "disabled" : ""}>
+            <option value="revenue" ${cur.type === "revenue" ? "selected" : ""}>${t.revenue}</option>
+            <option value="expense" ${cur.type === "expense" ? "selected" : ""}>${t.expense}</option>
           </select></div>
-        <div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">${t.amount} ($)</label>
-          <input name="amount" type="number" min="0.5" step="0.5" required class="dp-field mt-1" /></div>
+        <div><label class="${FIELD_LABEL}">${t.amount} ($)</label>
+          <input name="amount" type="number" min="0.01" step="any" required value="${cur.amount ?? ""}" ${linked ? "disabled" : ""} class="dp-field mt-1" dir="ltr" /></div>
+        <div><label class="${FIELD_LABEL}">التصنيف / Category</label>
+          <select name="category" class="dp-field mt-1" ${linked ? "disabled" : ""}>${catOptions(cur.type)}</select></div>
+        <div><label class="${FIELD_LABEL}">طريقة الدفع / Method</label>
+          <select name="method" class="dp-field mt-1">${cur.method ? "" : `<option value="">غير محدد</option>`}${methodOptions(cur.method || "")}</select></div>
       </div>
-      <div><label class="text-[10px] uppercase tracking-widest text-muted font-headline">${t.description}</label>
-        <input name="description" required class="dp-field mt-1" placeholder="Supplements POS..." /></div>
+      <div><label class="${FIELD_LABEL}">التاريخ / Date</label>
+        <input name="date" type="date" required value="${isoDay(cur.date)}" max="${isoDay(Date.now())}" class="dp-field mt-1" /></div>
+      <div><label class="${FIELD_LABEL}">${t.description}</label>
+        <input name="description" required maxlength="160" value="${escapeHtml(cur.description || "")}" class="dp-field mt-1" placeholder="بيع مكملات…" /></div>
       <div class="flex gap-3 pt-2">
-        <button type="button" data-close class="flex-1 py-3 rounded-xl border border-outline-variant text-muted font-bold uppercase text-sm pressable">${t.cancel}</button>
-        <button type="submit" class="flex-1 py-3 rounded-xl bg-primary-fixed text-black font-headline font-bold uppercase text-sm pressable">${t.save}</button>
+        ${row ? `<button type="button" data-del class="btn-alert flex-1">${t.delete}</button>` : `<button type="button" data-close class="btn-secondary flex-1">${t.cancel}</button>`}
+        <button type="submit" class="btn-primary flex-1">${t.save}</button>
       </div>
     </form>`);
-  mod.el.querySelector("[data-close]").onclick = mod.close;
-  $("#txForm", mod.el).addEventListener("submit", (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    store.insert("ledger", {
-      type: fd.get("type"),
-      amount: Number(fd.get("amount")),
-      description: fd.get("description").trim(),
-      category: fd.get("type") === "revenue" ? "other-income" : "other-expense",
-      date: Date.now(),
+  mod.el.querySelector("[data-close]")?.addEventListener("click", mod.close);
+  const form = $("#txForm", mod.el);
+  form.elements.type.onchange = () => { form.elements.category.innerHTML = catOptions(form.elements.type.value); };
+  mod.el.querySelector("[data-del]")?.addEventListener("click", async () => {
+    mod.close();
+    const ok = await confirmDialog({
+      titleEn: `Delete ${fmt.money(row.amount)}?`,
+      titleAr: `حذف الحركة «${escapeHtml(row.description || "")}» من المالية؟`,
+      confirmText: "Delete", danger: true,
     });
+    if (ok && deleteTx(row)) showToast("Deleted / تم الحذف");
+  });
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const el = form.elements;
+    const description = el.description.value.trim();
+    if (!description) return;
+    const day = el.date.value;
+    const data = {
+      type: el.type.value, amount: Number(el.amount.value), category: el.category.value, method: el.method.value, description,
+      date: row && day === isoDay(row.date) ? row.date : dayToTs(day),
+    };
+    const saved = row ? store.update("ledger", id, data) : store.insert("ledger", { ...data, ...(preset.billId ? { billId: preset.billId } : {}) });
+    if (!saved) return; // access gate opened
     mod.close();
     showToast("Saved / تم الحفظ");
   });
+}
+
+// Deleting a payment also undoes what recording it changed elsewhere.
+function deleteTx(row) {
+  if (!store.remove("ledger", row.id)) return false;
+  const trainer = row.category === "salary" && row.trainerId ? store.get("trainers", row.trainerId) : null;
+  // Only the latest salary: an older one no longer decides when the next is due.
+  if (trainer && "prevPaidAt" in row && trainer.lastPaidAt === row.paidAt) {
+    store.update("trainers", trainer.id, { lastPaidAt: row.prevPaidAt, advanceCarry: row.prevCarry });
+  }
+  const member = row.debt ? store.get("members", row.memberId) : null;
+  if (member) store.update("members", member.id, { dueAmount: roundMoney((Number(member.dueAmount) || 0) + Number(row.amount)) });
+  return true;
 }
 
 /* ============================================================
@@ -2617,7 +2950,7 @@ function viewReports() {
   const netGrowth = members.filter((m) => m.joinDate >= mStart && m.joinDate < mEnd).length;
   // Count by the actual expiry window (don't trust the stored status, which goes
   // stale once a member is renewed) so past months report correctly.
-  const expiredInMonth = members.filter((m) => m.expiresAt >= mStart && m.expiresAt < mEnd).length;
+  const expiredInMonth = members.filter((m) => m.status !== "frozen" && m.expiresAt >= mStart && m.expiresAt < mEnd).length;
   const activeNow = members.filter((m) => effStatus(m) !== "expired").length;
   const retention = activeNow + expiredInMonth > 0 ? Math.round((activeNow / (activeNow + expiredInMonth)) * 100) : 0;
 
@@ -2716,9 +3049,6 @@ function viewReports() {
         <p class="font-label text-xs uppercase tracking-widest text-on-surface">📈 Revenue Trend</p>
         <p class="font-arabic text-[10px] text-muted">اتجاه الإيرادات</p>
       </div>
-      <select class="bg-surface-container border-none text-xs text-muted rounded-md py-1 pl-2 pr-6 focus:ring-1 focus:ring-primary">
-        <option>Daily / يومي</option><option>Weekly / أسبوعي</option>
-      </select>
     </div>
     <div class="h-32 flex items-end justify-between gap-1 w-full mt-4">
       ${weekly.map((v, i) => `
@@ -2726,7 +3056,7 @@ function viewReports() {
              style="height:${Math.max(6, Math.round((v / wkMax) * 100))}%"></div>`).join("")}
     </div>
     <div class="flex justify-between mt-2 text-[10px] text-muted font-headline">
-      <span>W1</span><span>W2</span><span>W3</span><span>W4</span>
+      ${weekly.map((_, i) => `<span class="w-full text-center">${i * per + 1 <= daysInMonth ? `${i * per + 1}-${Math.min((i + 1) * per, daysInMonth)}` : ""}</span>`).join("")}
     </div>
   </div>
 
@@ -2762,7 +3092,7 @@ function viewReports() {
   $("#repPrev").onclick = () => { reportOffset--; viewReports(); };
   $("#repNext").onclick = () => { reportOffset++; viewReports(); };
   // "Export PDF" — the print window doubles as Save-as-PDF on every OS.
-  $("#repExport").onclick = printMonthlyReport;
+  $("#repExport").onclick = () => printMonthlyReport();
 }
 
 /* ============================================================
@@ -2905,6 +3235,17 @@ function viewProfile() {
               <p class="text-muted text-xs mt-1 font-headline">Default price per plan</p>
             </div>
             <button class="text-primary text-sm font-label uppercase tracking-widest group-hover:underline">Edit</button>
+          </div>
+          <div class="h-px bg-outline-variant w-full"></div>
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <p class="font-body text-sm font-medium text-on-surface uppercase tracking-wider">Trainers' page / <span class="font-arabic normal-case">صفحة المدربين</span></p>
+              <p class="text-muted text-xs mt-1 font-arabic" dir="rtl">رابط خاص لكل مدرب: يسجّل أعضاء جدد ويشوف مين انتهى ومين توقف من متدربيه فقط</p>
+            </div>
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input id="trainerPortalToggle" ${trainerPortalOn() ? "checked" : ""} class="sr-only peer" type="checkbox" aria-label="صفحة المدربين / Trainers' page"/>
+              <div class="w-11 h-6 bg-surface-container-highest rounded-full peer after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full peer-checked:bg-primary"></div>
+            </label>
           </div>
           <div class="h-px bg-outline-variant w-full"></div>
           <div class="flex items-center justify-between">
@@ -3149,7 +3490,9 @@ function viewProfile() {
     b.addEventListener("click", () => { i18n.setLang(b.dataset.lang); paintLang(); }));
 
   $("#gymNameRow").onclick = openGymNameModal;
-  $("#gymNameRow").onclick = openGymNameModal;
+  $("#trainerPortalToggle").onchange = (e) => {
+    if (!setTrainerPortal(e.target.checked)) e.target.checked = !e.target.checked;
+  };
   $("#planPricesRow").onclick = () => openPlanPrices();
   $("#copyKey").onclick = async () => {
     try { await navigator.clipboard.writeText(`DP-${lic.code}`); showToast("Copied / تم النسخ"); }
@@ -3238,14 +3581,7 @@ function viewProfile() {
       l.id, new Date(l.ts).toISOString(), l.action, l.collection, l.itemId,
       l.userId, l.userName, l.userEmail, (l.details?.fields || []).join(";")
     ]);
-    const csv = [headers.join(","), ...rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(","))].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `audit-log-${new Date().toISOString().slice(0,10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadCSV(`audit-log-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
     showToast("Audit log exported / تم تصدير السجل");
   });
 
@@ -3333,6 +3669,9 @@ function openChangeCode() {
           REVOKED: "Code has been revoked / الكود ملغي",
           ALREADY_USED: "Code already used on another device / الكود مستخدم على جهاز آخر",
           DEVICE_LIMIT: "Device limit reached / تم الوصول لحد الأجهزة",
+          LOGIN_REQUIRED: "Sign in again, then change the code / سجّل الدخول من جديد ثم غيّر الكود",
+          RATE_LIMITED: "Too many attempts — try again in 15 min / محاولات كثيرة، جرّب بعد 15 دقيقة",
+          NETWORK: "No connection / لا يوجد اتصال",
           ACTIVATION_DISABLED: "Code activation is currently disabled — contact admin / التفعيل عبر الأكواد موقوف حالياً — تواصل مع الإدارة",
           SUSPENDED: "Account suspended by administrator / الحساب موقوف إدارياً",
           SUB_EXPIRED: "Your subscription has expired — please renew / انتهى اشتراكك، يرجى التجديد",
@@ -3344,12 +3683,12 @@ function openChangeCode() {
         return;
       }
       if (res.record) {
-        try { const { license } = await import("./license.js"); license.save(res.record); } catch {}
-        try { const { writeCodeSession } = await import("./session.js"); writeCodeSession(res.record); } catch {}
+        const { installCodeLicence } = await import("./cloud-link.js");
+        installCodeLicence(res.record);
         sessionStorage.setItem("dp_code", res.record.code);
       }
       mod.close();
-      showToast(res.idempotent ? "Already active / مفعّل مسبقاً" : "✅ Activation code updated / تم تحديث كود التفعيل");
+      showToast(res.alreadyUsed ? "Already active / مفعّل مسبقاً" : "✅ Activation code updated / تم تحديث كود التفعيل");
       setTimeout(() => location.reload(), 500);
     } catch {
       msgEl.textContent = "Connection error / خطأ بالاتصال";
@@ -3360,7 +3699,7 @@ function openChangeCode() {
 async function codesDbChangeCode(oldCode, newCode) {
   const { codesDb } = await import("./db.js");
   // Use the activate endpoint with the new code to switch
-  return codesDb.activate(newCode, { deviceId: localStorage.getItem("dp_device_id") || "", deviceName: "Web App" });
+  return codesDb.activate(newCode);
 }
 
 async function codesDbChange(code, cur, next) {
@@ -3375,6 +3714,7 @@ async function codesDbChange(code, cur, next) {
 function renderSyncBadge() {
   const el = document.getElementById("syncStatusText");
   if (!el || !store.syncStatus) return;
+  if (document.getElementById("syncStatusBar")) return; // dashboard: sync-status-ui.js owns it
   const st = store.syncStatus();
   let txt, cls;
   if (st.state === "off") {
@@ -3457,7 +3797,7 @@ async function configureDriveBackup() {
   if (!L || !L.code) { showToast("No license found / لا يوجد ترخيص", "err"); return; }
   if (!L.data_enabled) { showToast("Cloud sync disabled for this code / السحابة معطّلة لهذا الكود", "err"); return; }
 
-  const apiUrl = (window.appConfig?.apiUrl || "").replace(/\/+$/, "");
+  const apiUrl = (appConfig.apiUrl || "").replace(/\/+$/, "");
   const driveApiUrl = apiUrl.replace("/gymos-api", "/gymos-drive-backup");
 
   // Check current status
@@ -3645,7 +3985,7 @@ show("dashboard");
 // writes to the store; the store's emit triggers rerender() above, which runs
 // viewDashboard — and any const defined later in this module (e.g. tierLabel)
 // is still in the TDZ at that point. Running here keeps all consts live.
-applyGymName();
+applySharedSettings();
 syncExpiryNotifications();
 
 // Subscription gate. An expired licence keeps the data readable and

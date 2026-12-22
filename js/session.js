@@ -28,6 +28,10 @@ export function readSession() {
   catch { return null; }
 }
 
+// Accounts carry both epoch-ms and ISO strings; Number("2026-…") is NaN, which
+// read as "no expiry on record" and locked paying users to read-only.
+const toMs = (v) => Number(v) || Date.parse(v) || 0;
+
 // Normalise and persist. Returns the stored session, or null when there is
 // no usable id (nothing is written in that case).
 export function writeSession(user = {}) {
@@ -40,8 +44,8 @@ export function writeSession(user = {}) {
     name: String(user.name || user.email || ""),
     status: String(user.status || "active"),
     subscription: String(user.subscription || "active"),
-    subStart: Number(user.subStart) || now,
-    subEnd: Number(user.subEnd) || 0,
+    subStart: toMs(user.subStart) || now,
+    subEnd: toMs(user.subEnd),
     subTier: String(user.subTier || "standard"),
     loginAt: now,
   };

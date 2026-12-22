@@ -74,6 +74,7 @@
     import { supabase } from '../js/supabase-client.js';
     import { APP_BASE } from '../js/config.js';
     import { writeSession } from '../js/session.js';
+    import { store } from '../js/store.js';
 
     const statusEl = document.getElementById('cbStatus');
     const subEl = document.getElementById('cbSub');
@@ -301,6 +302,7 @@
 
       // Persist user data for app access — via the single session writer
       // (INV5), same normalised shape as every other login path.
+      store.ensureCodeSession();
       writeSession({
         id: user.id,
         email: user.email,

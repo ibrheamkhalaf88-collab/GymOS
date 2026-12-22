@@ -28,8 +28,11 @@ test("send-otp never reports success when the email was not sent", () => {
 
 test("OTP codes use crypto randomness and the admin flow keeps one live code", () => {
   assert.doesNotMatch(sendOtp + adminOtp, /Math\.random/);
-  assert.match(sendOtp, /otpDigits\(\)/);
-  assert.match(adminOtp, /update\(\{ used: true \}\)\.eq\("email", ADMIN_EMAIL\)\.eq\("used", false\)/);
+  const issue = api.slice(api.indexOf("async function issueOtp("), api.indexOf("async function consumeOtp("));
+  assert.match(issue, /otpDigits\(\)/);
+  assert.match(issue, /update\(\{ used: true \}\)\.eq\("email", email\)\.eq\("used", false\)/);
+  assert.match(sendOtp, /issueOtp\(email\)/);
+  assert.match(adminOtp, /issueOtp\(ADMIN_EMAIL\)/);
 });
 
 test("reset-password.html is readable Arabic (no Windows-1256 mojibake)", () => {

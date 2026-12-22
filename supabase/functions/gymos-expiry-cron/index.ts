@@ -172,7 +172,15 @@ async function collectExpiring(days: number): Promise<any[]> {
     users.push(...(data?.users || []));
     if ((data?.users || []).length < 200) break;
   }
-  const { data: allCodes } = await sb.from("codes").select("*");
+  // Paged past the 1000-row cap, and a failed read stops the run: without the
+  // code rows, customers would be emailed from stale metadata.
+  const allCodes: any[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from("codes").select("*").order("code").range(from, from + 999);
+    if (error) throw new Error(`codes failed: ${error.message}`);
+    allCodes.push(...(data || []));
+    if ((data || []).length < 1000) break;
+  }
   const codeByOwner = new Map<string, any[]>();
   for (const c of allCodes || []) {
     const k = String(c.owner || "").toLowerCase();
@@ -263,7 +271,9 @@ async function run(days: number): Promise<Record<string, unknown>> {
   // DAILY — without the check a 13-day window would email the same customer
   // 13 times. A renewal creates a new sub_end, which is eligible again.
   {
-    const { data: prior } = await sb.from("expiry_notices").select("email,sub_end");
+    const { data: prior, error } = await sb.from("expiry_notices").select("email,sub_end")
+      .gte("sub_end", new Date(Date.now() - DAY_MS).toISOString());
+    if (error) throw new Error(`expiry_notices failed: ${error.message}`); // sending blind would repeat emails daily
     const seen = new Set((prior || []).map((n: any) => `${String(n.email).toLowerCase()}|${new Date(n.sub_end).toISOString()}`));
     rows = rows.filter((r: any) => {
       if (r.subEnd == null) return true; // no fixed end -> nothing to dedup on

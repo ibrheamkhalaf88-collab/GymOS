@@ -24,13 +24,15 @@ rows, tombstones, or another account's namespace — with or without a tombstone
 
 ### 2. `LOGIN MUST NEVER CREATE A SECOND USER WHEN THE AUTH USER ALREADY EXISTS`
 
-A sign-in (email/password, Google, demo, or activation code) must resolve to
+A sign-in (email/password, Google, or activation code) must resolve to
 the existing identity for that credential. No login path may mint a second
 record for the same email, phone, or code.
 
-- Code logins resolve to `id = <code>` on **both** the online and demo paths
-  (`js/session.js` → `codeSessionFromRecord`, mirrored by
-  `demoSignIn` in `js/login.js`).
+- Code logins resolve to `id = <code>` (`js/session.js` →
+  `codeSessionFromRecord`), installed only through
+  `js/cloud-link.js` → `installCodeLicence`.
+- Signing in with a code **and its password** switches the device to that
+  code's session; the previous account's rows stay in their own namespace.
 - `writeCodeSession()` never hijacks a real account's session: with another
   real account signed in it leaves the session untouched; only a device-local
   `TRI-`/`TRIAL-` session may be replaced.

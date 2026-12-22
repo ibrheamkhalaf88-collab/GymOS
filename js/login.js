@@ -4,10 +4,9 @@
 import { APP_BASE } from './config.js';
 import { computeAccess, READONLY } from './access.js';
 import { isNativeApp, startNativeGoogleOAuth, armNativeOAuthReturn } from './native-oauth.js';
-import { codesDb } from './db.js';
-import { license } from './license.js';
-import { writeSession } from './session.js';
-import { showToast } from './ui.js';
+import { getDeviceId } from './license.js';
+import { readSession, writeSession } from './session.js';
+import { store } from './store.js';
 
 const $    = (sel, root = document) => root.querySelector(sel);
 const msg  = $('#loginMsg');
@@ -46,55 +45,6 @@ const REASON_NOTICES = {
     <p class="arabic-text text-xs mt-1 leading-relaxed" dir="ltr" style="color:#8e9379;">${notice.en}</p>`;
   el.classList.remove('hidden');
 })();
-
-// Check if this is first login (no trial used yet)
-function isFirstLogin() {
-  return !localStorage.getItem('dp_welcome_shown') && !localStorage.getItem('dp_trial_used');
-}
-
-// Auto-activate 30-day trial for first-time users (no modal, automatic)
-async function autoActivateTrial(_userEmail) {
-  const shown = localStorage.getItem('dp_welcome_shown');
-  if (shown) return false; // Already shown
-  // This device already has a licence (paid code, account-linked code or the
-  // server-minted trial from linkCloudIdentity). license.save() replaces the
-  // WHOLE record, so the local fallback below used to detach the device from
-  // its real cloud gym on a fresh device's first login — sync then pushed to
-  // a placeholder code, failed, and looked like "my data disappeared".
-  if (license.get()?.code) return false;
-  
-  localStorage.setItem('dp_welcome_shown', '1');
-  
-  // Create trial via codesDb with timeout
-  try {
-    const res = await Promise.race([
-      codesDb.activate('TRIAL-' + Date.now().toString(36).toUpperCase().slice(-6), {
-        deviceId: localStorage.getItem('dp_device_id') || '',
-        deviceName: navigator.userAgent.slice(0, 40)
-      }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Trial activation timed out')), 10000))
-    ]);
-    if (res.ok) {
-      license.save(res.record);
-      localStorage.setItem('dp_trial_used', '1');
-      localStorage.setItem('dp_cloud', '1');
-      showToast('🎁 تم تفعيل 30 يوم مجاناً كهدية ترحيبية! / 30-day welcome trial activated!');
-    } else {
-      // Fallback: create local trial
-      const trialCode = 'TRI-' + Math.random().toString(36).substring(2, 8).toUpperCase();
-      license.save({ code: trialCode, tier: 'trial', days: 30 });
-      localStorage.setItem('dp_trial_used', '1');
-      showToast('🎁 تم تفعيل 30 يوم مجاناً كهدية ترحيبية! / 30-day welcome trial activated!');
-    }
-  } catch {
-    // Fallback: create local trial
-    const trialCode = 'TRI-' + Math.random().toString(36).substring(2, 8).toUpperCase();
-    license.save({ code: trialCode, tier: 'trial', days: 30 });
-    localStorage.setItem('dp_trial_used', '1');
-    showToast('🎁 تم تفعيل 30 يوم مجاناً كهدية ترحيبية! / 30-day welcome trial activated!');
-  }
-  return true;
-}
 
 /* Resend the signup confirmation email when login reports an unconfirmed
    inbox. Throttled 30s so it can't be used as a mail spammer. */
@@ -143,36 +93,15 @@ async function setLoading(on) {
   }
 }
 
-/* -------- DEMO mode helpers -------- */
-async function demoSignIn(email, password) {
-  const db = await import('./db.js');
-  const { validatePassword } = await import('./validate.js');
-  if (!validatePassword(password)) return { ok: false, error: 'Invalid email or password' };
-  const users = db.demoUsersAll ? db.demoUsersAll() : [];
-  let user = null;
-  if (db.findDemoUser) user = db.findDemoUser(email);
-  if (!user) {
-    const allCodes = db.demoAll ? db.demoAll() : [];
-    const codeMatch = allCodes.find(c => c.code === email && c.used);
-    if (codeMatch) user = { id: codeMatch.code, email: codeMatch.code, name: codeMatch.usedDeviceName || codeMatch.owner || codeMatch.code, status: 'active', subscription: codeMatch.tier === 'lifetime' ? 'active' : (codeMatch.tier || 'trial'), subStart: codeMatch.createdAt || Date.now(), subEnd: (codeMatch.createdAt || Date.now()) + (codeMatch.days || 30) * 86400000, subTier: codeMatch.tier || 'trial' };
-  }
-  if (!user) return { ok: false, error: 'No account found with this email or code' };
-  const demoUsers = db.demoUsersAll();
-  const du = demoUsers.find(u => u.id === user.id);
-  if (du && du.passHash === 'demo' && du.plainPassword !== password) return { ok: false, error: 'Invalid email or password' };
-  const updated = users.map(u => u.id === user.id ? { ...u, lastLogin: Date.now() } : u);
-  if (db.demoUsersSave) db.demoUsersSave(updated);
-  return { ok: true, user };
-}
-
 /* -------- Check if user already has an active session -------- */
-// 30 days, matching the licence/subscription horizon — the previous 24h window
-// made paying users re-login daily for no reason. The app itself re-verifies
-// access via access.js, so a stale-but-valid session is harmless.
-const SESSION_AUTOLOGIN_MS = 30 * 24 * 60 * 60 * 1000;
+// No age limit: signing in needs the network, so expiring the session here
+// locked offline users out of their own data. access.js decides what an
+// account may do once inside.
 function checkExistingSession() {
-  const currentUser = JSON.parse(localStorage.getItem('dp_current_user'));
-  if (currentUser && currentUser.loginAt && (Date.now() - currentUser.loginAt < SESSION_AUTOLOGIN_MS)) {
+  // Sent here on purpose to sign in again: bouncing back would loop.
+  if (urlParams.has('reason')) return false;
+  const currentUser = readSession();
+  if (currentUser?.id) {
     const subCheck = checkSubscription(currentUser);
     if (subCheck.ok) { window.location.href = 'app.html'; return true; }
     // Session exists but subscription expired — show clear message instead of silent fail
@@ -215,6 +144,7 @@ function checkSubscription(user) {
 function storeUserSession(user) {
   // Phase B: session.js is the single writer/normaliser for dp_current_user
   // (and it keeps dp_user_email / dp_user_id in sync with it).
+  store.ensureCodeSession(); // rows of an older session-less licence stay with that licence
   writeSession(user);
 }
 
@@ -239,8 +169,8 @@ form.addEventListener('submit', async (e) => {
   const email    = $('#email').value.trim();
   const password = $('#password').value;
   if (!email || !password) { setMsg('All fields are required / جميع الحقول مطلوبة'); return; }
-  const { validatePassword } = await import('./validate.js');
-  if (!validatePassword(password)) { setMsg('Weak password / كلمة سر ضعيفة (8+ chars, 1 letter + 1 digit)'); setLoading(false); return; }
+  // No strength check at sign-in: it is for choosing a password. Here it only
+  // locked out people whose existing password (or admin-issued one) had no digit.
 
   /* ---- Licence code + password ----
      Trial/activation accounts are identified by their code and live behind
@@ -255,11 +185,8 @@ form.addEventListener('submit', async (e) => {
       const { codesDb } = await import('./db.js');
       const res = await codesDb.verifyClientLogin(code, password);
       if (res.ok) {
-        const { license } = await import('./license.js');
-        license.save(res.record);
-        localStorage.setItem('dp_license_mode', codesDb.mode());
-        const L = license.get();
-        localStorage.setItem('dp_cloud', (codesDb.mode() === 'online' && L && L.data_enabled !== false) ? '1' : '0');
+        const { installCodeLicence } = await import('./cloud-link.js');
+        installCodeLicence(res.record, { login: true });
         setMsg('👋 Welcome back! / أهلاً بعودتك', '#CCFF00');
         setTimeout(() => { window.location.href = 'app.html'; }, 600);
         return;
@@ -336,18 +263,8 @@ async function doEmailPasswordLogin(email, password, returnUrl) {
       const result = { ok: true, user: { id: supUser.id, email: supUser.email, name: supUser.user_metadata?.name || supUser.email.split('@')[0], status: 'active', subscription: sub, subStart: supUser.user_metadata?.subStart || Date.now(), subEnd: subEnd, subTier: supUser.user_metadata?.subTier || 'trial' } };
       // Adopt the server code bound to this account so this device syncs the
       // same gym data as every other device (was: email logins never synced).
-      try { const { linkCloudIdentity } = await import('./cloud-link.js'); await linkCloudIdentity(supabase); } catch {}
       storeUserSession(result.user);
-      try {
-        if (isFirstLogin()) {
-          await Promise.race([
-            autoActivateTrial(result.user.email),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Auto trial activation timed out')), 10000))
-          ]);
-        }
-      } catch (e) {
-        console.warn('[login] autoActivateTrial failed:', e?.message || e);
-      }
+      try { const { linkCloudIdentity } = await import('./cloud-link.js'); await linkCloudIdentity(supabase); } catch {}
       window.location.href = returnUrl;
       return;
     } catch (err) {
@@ -370,43 +287,11 @@ async function doEmailPasswordLogin(email, password, returnUrl) {
         setLoading(false);
         return;
       }
-      // Network/transient error — but NEVER fall through to a demo account when
-      // a real identity already lives on this device: demoSignIn writes a
-      // different dp_current_user id, which hides the real data behind another
-      // namespace ("I logged in again and everything is gone").
-      const hasRealIdentity = localStorage.getItem('dp_current_user') || localStorage.getItem('dp_license')
-        || Object.keys(localStorage).some((k) => k.startsWith('sb-') && k.endsWith('-auth-token'));
-      if (hasRealIdentity) {
-        setMsg('لا يوجد اتصال بالإنترنت — أعد المحاولة / No internet connection — please try again');
-        setLoading(false);
-        return;
-      }
-      console.warn('[login] Supabase unavailable, using demo fallback:', err?.message || err);
+      console.warn('[login] sign-in did not complete:', err?.message || err);
     }
   }
-  // Demo fallback
-  let result;
-  try {
-    result = await demoSignIn(email, password);
-  } catch (e) {
-    console.error('[login] demoSignIn threw:', e);
-    setMsg('Login error — please try again / خطأ في تسجيل الدخول — حاول مرة ثانية');
-    setLoading(false);
-    return;
-  }
-  if (!result.ok) { setMsg(result.error || 'Login failed'); setLoading(false); return; }
-  storeUserSession(result.user);
-  try {
-    if (isFirstLogin()) {
-      await Promise.race([
-        autoActivateTrial(result.user.email),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Auto trial activation timed out')), 10000))
-      ]);
-    }
-  } catch (e) {
-    console.warn('[login] autoActivateTrial failed:', e?.message || e);
-  }
-  window.location.href = returnUrl;
+  setMsg('لا يوجد اتصال بالإنترنت — أعد المحاولة / No internet connection — please try again');
+  setLoading(false);
 }
 
 /* -------- Forgot password -------- */
@@ -541,15 +426,13 @@ const passField = document.getElementById('passField');
 const otpField = document.getElementById('otpField');
 const verifyLoginOtpBtn = document.getElementById('verifyLoginOtpBtn');
 const backToPassBtn = document.getElementById('backToPassBtn');
+const resendLoginOtpBtn = document.getElementById('resendLoginOtpBtn');
 
 if (otpToggle) {
   otpToggle.addEventListener('click', () => {
     if (passField) passField.classList.add('hidden');
     if (otpField) otpField.classList.remove('hidden');
-    const emailInput = document.getElementById('email');
-    if (emailInput && !emailInput.value.includes('@')) {
-      setMsg('Enter your email first / أدخل بريدك أولاً');
-    }
+    sendLoginOtp();
   });
 }
 
@@ -590,20 +473,19 @@ if (verifyLoginOtpBtn) {
       const res = await fetch(`${appConfig.apiUrl}/api/auth/verify-otp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, code, deviceId: localStorage.getItem('dp_device_id') || '' }),
+        body: JSON.stringify({ email, code, deviceId: getDeviceId() }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || data.error || 'Verification failed');
       const { setJwt } = await import('./db.js');
       setJwt(data.token);
-      const { writeSession } = await import('./session.js');
-      writeSession(data.user);
+      storeUserSession(data.user);
       const { license } = await import('./license.js');
       license.save(data.record);
       localStorage.setItem('dp_license_mode', 'online');
       localStorage.setItem('dp_cloud', '1');
       setMsg('✓ Welcome! / أهلاً بك', '#CCFF00');
-      setTimeout(() => { window.location.href = 'app.html'; }, 800);
+      setTimeout(() => { window.location.href = returnUrl; }, 800);
     } catch (err) {
       setMsg(`Invalid code — ${err?.message || 'try again'} / رمز خاطئ`);
       document.querySelectorAll('#otpField .otp-box').forEach((b) => { b.value = ''; });
@@ -613,27 +495,39 @@ if (verifyLoginOtpBtn) {
   });
 }
 
-// Send OTP on email blur (when in OTP mode and email is valid)
-const emailInput = document.getElementById('email');
-if (emailInput) {
-  emailInput.addEventListener('blur', async () => {
-    if (!otpField || otpField.classList.contains('hidden')) return;
-    const email = emailInput.value.trim().toLowerCase();
-    if (!email || !email.includes('@')) return;
-    try {
-      const { appConfig } = await import('./config.js');
-      const res = await fetch(`${appConfig.apiUrl}/api/auth/send-otp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setMsg('✓ Code sent / تم إرسال الرمز', '#CCFF00');
-    } catch (e) {
-      setMsg('Failed to send code / فشل الإرسال');
-    }
-  });
+/* The code is sent when the user switches to this mode, or finishes typing the
+   address in it — once per address. Asking again is an explicit tap on Resend. */
+let otpSentTo = '';
+async function sendLoginOtp({ resend = false } = {}) {
+  if (!otpField || otpField.classList.contains('hidden')) return;
+  const email = $('#email').value.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    setMsg('Enter your email first / أدخل بريدك أولاً');
+    return;
+  }
+  if (email === otpSentTo && !resend) return;
+  otpSentTo = email;
+  if (resendLoginOtpBtn) resendLoginOtpBtn.disabled = true;
+  setMsg('Sending code… / جاري إرسال الرمز…', '#CCFF00');
+  try {
+    const { appConfig } = await import('./config.js');
+    const res = await fetch(`${appConfig.apiUrl}/api/auth/send-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    if (res.status === 429) { setMsg('Too many codes — try again later / طلبات كثيرة — حاول لاحقاً'); return; }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    setMsg(`✓ Code sent to ${email} / تم إرسال الرمز`, '#CCFF00');
+  } catch {
+    otpSentTo = ''; // nothing went out: leaving the field again may retry
+    setMsg('Failed to send code / فشل الإرسال');
+  } finally {
+    setTimeout(() => { if (resendLoginOtpBtn) resendLoginOtpBtn.disabled = false; }, 15000);
+  }
 }
+resendLoginOtpBtn?.addEventListener('click', () => sendLoginOtp({ resend: true }));
+$('#email')?.addEventListener('blur', () => { if ($('#email').value.trim()) sendLoginOtp(); });
 
 /* -------- Safety net: force-unfreeze loading after 30s (last resort) -------- */
 setTimeout(() => {

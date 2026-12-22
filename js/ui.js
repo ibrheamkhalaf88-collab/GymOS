@@ -63,7 +63,7 @@ export const fmt = {
     const num = Number(n) || 0;
     return `${num < 0 ? "-" : ""}${currency}${Math.abs(num).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
   },
-  date(ts, lang = "en") {
+  date(ts) {
     try {
       return new Date(ts).toLocaleDateString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric" });
     } catch { return "—"; }

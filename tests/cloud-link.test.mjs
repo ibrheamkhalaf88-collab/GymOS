@@ -8,7 +8,6 @@ import { readFileSync } from "node:fs";
 const fn = readFileSync(new URL("../supabase/functions/gymos-api/index.ts", import.meta.url), "utf8");
 const db = readFileSync(new URL("../js/db.js", import.meta.url), "utf8");
 const login = readFileSync(new URL("../js/login.js", import.meta.url), "utf8");
-const signup = readFileSync(new URL("../js/signup.js", import.meta.url), "utf8");
 const link = readFileSync(new URL("../js/cloud-link.js", import.meta.url), "utf8");
 const app = readFileSync(new URL("../js/app.js", import.meta.url), "utf8");
 
@@ -58,9 +57,8 @@ test("server: verifyJwt is not confused with Supabase tokens (getUser used inste
   assert.match(fn, /sb\.auth\.getUser\(h\)/);
 });
 
-test("client: db.js exposes discover + mint helpers with the session's bearer", () => {
+test("client: db.js exposes the discover helper with the session's bearer", () => {
   assert.match(db, /export function findLinkedCode\(accessToken, deviceId, deviceName\)/);
-  assert.match(db, /export function mintLinkedTrial\(accessToken, deviceId\)/);
   assert.match(db, /Authorization: `Bearer \$\{accessToken\}`/);
 });
 
@@ -70,6 +68,6 @@ test("client: login, signup and app-boot all adopt the cloud code (never blockin
   for (const [name, src] of [["login", login], ["app", app]]) {
     assert.match(src, /linkCloudIdentity/, `${name}.js must adopt the account's code`);
   }
-  assert.match(link, /if \(e\?\.code !== "NO_CODE"\) throw e;/); // only NO_CODE mints a trial
+  assert.match(link, /if \(e\?\.code !== "NO_CODE"\) throw e;/); // only NO_CODE keeps the device licence
   assert.match(link, /catch \(e\) \{\s*console\.warn\("\[cloud-link\]/); // never blocks sign-in
 });

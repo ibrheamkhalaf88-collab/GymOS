@@ -1,14 +1,14 @@
 // ============================================================
 // Activation — validate the license key against the online
-// codes database (Firestore) or demo store, then save locally.
+// server, then save locally.
 // ============================================================
 
-import { codesDb, setJwt, getJwt } from "./db.js";
+import { codesDb, getJwt } from "./db.js";
 import { license, deviceName } from "./license.js";
 import { showToast, openModal } from "./ui.js";
 import { appConfig } from "./config.js";
 import { store } from "./store.js";
-import { writeCodeSession, readSession, isTrialSessionId } from "./session.js";
+import { installCodeLicence } from "./cloud-link.js";
 import { supabase } from "./supabase-client.js";
 
 if (license.isActive()) { location.replace("app.html"); }
@@ -27,8 +27,8 @@ async function requireLogin() {
     if (session?.user?.email) return true;
   } catch {}
   
-  // Check for demo mode session
-  if (sessionStorage.getItem("dp_demo_admin") === "1" || localStorage.getItem("dp_current_user")) {
+  // A gym session already on this device
+  if (localStorage.getItem("dp_current_user")) {
     return true;
   }
   
@@ -36,8 +36,7 @@ async function requireLogin() {
 }
 
 function redirectToLogin(reason = "login_required") {
-  const returnUrl = encodeURIComponent(location.href);
-  location.href = `login.html?reason=${reason}&return=${returnUrl}`;
+  location.href = `login.html?reason=${reason}&return=activate.html`;
 }
 
 // The access gate deep-links here as activate.html#trial when a user has no
@@ -51,9 +50,6 @@ if (location.hash === "#trial") {
     setTimeout(() => b.classList.remove("ring-2", "ring-[#CCFF00]", "shadow-[0_0_24px_rgba(204,255,0,.45)]"), 6000);
   });
 }
-
-// ---- Header info ----
-const isOnline = codesDb.mode() === "online";
 
 // ---- Display User Email ----
 async function displayUserEmail() {
@@ -80,7 +76,7 @@ async function displayUserEmail() {
     } catch {}
   }
   
-  // 3. Check for demo mode session
+  // 3. The session on this device
   if (!email) {
     try {
       const user = JSON.parse(localStorage.getItem("dp_current_user") || "null");
@@ -193,21 +189,7 @@ function setError(text) {
   msg.style.color = "#ff3366";
 }
 
-// ---- Phase B: كود التفعيل يجب أن يترك خلفه dp_current_user ----
-// بدون جلسة يطرد app.html الزائر إلى login.html، وبدونها يظل المتجر يقرأ
-// المفاتيح العمومية dp_<collection> بلا عزل. جلسات الحسابات الحقيقية لا
-// تُستبدَل أبداً (قواعد session.js) — لكن جلسة التجربة الجهازية تنتقل إلى
-// الكود الحقيقي وبياناتها تتبع الجهاز معها.
-function sessionFromCode(record) {
-  const prevId = readSession()?.id || "";
-  const written = writeCodeSession(record);
-  if (written && prevId && written.id !== prevId && isTrialSessionId(prevId)) {
-    try { store.adoptNamespace(prevId, written.id); } catch { /* لا نوقف التفعيل أبداً */ }
-  }
-  return written;
-}
-
-// ---- Free 30-day trial (once per device — server-issued when online) ----
+// ---- Free 30-day trial (once per device, kept on this device only) ----
 const TRIAL_FLAG = "dp_trial_used";
 document.getElementById("trialBtn").addEventListener("click", async () => {
   const loggedIn = await requireLogin();
@@ -222,44 +204,12 @@ document.getElementById("trialBtn").addEventListener("click", async () => {
     msg.style.color = "#ff3366";
     return;
   }
-  // حاول إصدار تجربة من السيرفر عند الاتصال — يمنع تجاوز المسح
-  if (codesDb.mode() === "online" && navigator.onLine) {
-    setLoading(true);
-    try {
-      const res = await fetch(`${appConfig.apiUrl}/api/trial`, { method: "POST", headers: { "Content-Type": "application/json", apikey: appConfig.supabaseAnonKey || "" }, body: JSON.stringify({ deviceId: localStorage.getItem("dp_device_id") || "" }) });
-      if (res.ok) {
-        const data = await res.json();
-        const rec = data.record || { code: data.code, tier: "trial", days: 30, data_enabled: true };
-        // Keep the server-issued token. Dropping it (the old behaviour) left the
-        // trial with dp_cloud=0, so nothing was ever backed up and a second
-        // device had no way in.
-        if (data.token) setJwt(data.token);
-        sessionStorage.setItem("dp_code", rec.code);
-        license.save(rec);
-        sessionFromCode(rec);
-        localStorage.setItem(TRIAL_FLAG, "1");
-        localStorage.setItem("dp_license_mode", "online");
-        localStorage.setItem("dp_cloud", rec.data_enabled === false ? "0" : "1");
-        await restoreCloudData(rec.code);
-        markDigits("success");
-        showToast(`🎁 تجربة 30 يوم — كودك للدخول: ${rec.code} / 30-day trial, your code: ${rec.code}`);
-        // Ask for a password up front. Without it the trial code keeps a null
-        // pass_hash, so clearing site data or switching device locked the user
-        // out permanently — there was no way back in. Now they can sign in from
-        // any browser with their code + password.
-        await askSetPassword(rec);
-        setTimeout(() => location.replace("app.html"), 900);
-        return;
-      }
-    } catch {} finally { setLoading(false); }
-  }
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const pick = () => alphabet[Math.floor(Math.random() * alphabet.length)];
   const trialCode = `TRI-${pick()}${pick()}${pick()}`;
-  license.save({ code: trialCode, tier: "trial", days: 30 });
-  sessionFromCode({ code: trialCode, tier: "trial", days: 30 });
+  // Local-only trial: the server has no such code, so there is nothing to sync to.
+  installCodeLicence({ code: trialCode, tier: "trial", days: 30, data_enabled: false });
   localStorage.setItem(TRIAL_FLAG, "1");
-  localStorage.setItem("dp_license_mode", codesDb.mode());
   // ختم جهازي إضافي لمنع المسح البسيط
   try { localStorage.setItem("dp_trial_device", localStorage.getItem("dp_device_id") || ""); } catch {}
   markDigits("success");
@@ -306,7 +256,6 @@ async function askSetPassword(record) {
 }
 
 async function restoreCloudData(_code) {
-  if (!isOnline) return;
   try {
     await store.syncNow();
     showToast("☁️ البيانات متزامنة مع باقي الأجهزة / synced across devices");
@@ -352,11 +301,7 @@ form.addEventListener("submit", async (e) => {
         markDigits("error");
         return;
       }
-      license.save(res.record);
-      sessionFromCode(res.record);
-      localStorage.setItem("dp_license_mode", codesDb.mode());
-      const L = license.get();
-      localStorage.setItem("dp_cloud", (isOnline && L.data_enabled) ? "1" : "0");
+      installCodeLicence(res.record, { login: true }); // code + password proves who it is
       await restoreCloudData(res.record.code);
       markDigits("success");
       showToast(`👋 Welcome back! / أهلاً بعودتك`);
@@ -390,6 +335,10 @@ form.addEventListener("submit", async (e) => {
         INVALID_FORMAT: "Invalid code format / صيغة الكود غير صحيحة",
         NOT_FOUND: "Code not found — check it or request a new one / الكود غير موجود",
         REVOKED: "This code has been revoked / تم إيقاف هذا الكود",
+        LOGIN_REQUIRED: "Sign in with your email first, then enter the code. Already activated it? Use Client login below / سجّل دخولك بالإيميل أولاً ثم أدخل الكود. إذا كان الكود مفعّلاً من قبل استخدم «دخول العملاء» بالأسفل",
+        CODE_BOUND_TO_OTHER: "This code belongs to another account / الكود مخصص لحساب آخر",
+        CODE_EXPIRED: "This code has expired / الكود منتهي الصلاحية",
+        RATE_LIMITED: `Too many attempts — wait ${Math.ceil((result.secs || 900) / 60)} min / محاولات كثيرة، انتظر`,
         DEVICE_LIMIT: "Device limit reached for this code / تم الوصول لحد الأجهزة المسموح بها لهذا الكود",
         SUSPENDED: 'Account suspended by administrator',
         SUB_EXPIRED: 'Your subscription has expired',
@@ -398,18 +347,19 @@ form.addEventListener("submit", async (e) => {
         NETWORK: "No connection — check your internet / لا يوجد اتصال — افحص الشبكة",
       };
       fail(errors[result.error] || "Activation failed / فشل التفعيل");
+      if (result.error === "LOGIN_REQUIRED") {
+        const link = document.createElement("a");
+        link.href = "login.html?reason=request_code&return=activate.html";
+        link.textContent = "تسجيل الدخول / Sign in";
+        link.className = "block mt-2 underline";
+        link.style.color = "#CCFF00";
+        msg.appendChild(link);
+      }
       markDigits("error");
       return;
     }
 
-    license.save(result.record);
-    sessionFromCode(result.record);
-    localStorage.setItem("dp_license_mode", codesDb.mode());
-    // Auto-enable cloud sync: activation already mints a JWT, so no manual
-    // "enable cloud" / password step is required for data upload. (Fixes the
-    // "client must enable sync by hand" friction.)
-    const _lic = license.get();
-    localStorage.setItem("dp_cloud", (isOnline && _lic && _lic.data_enabled !== false) ? "1" : "0");
+    installCodeLicence(result.record);
     markDigits("success");
     if (result.alreadyUsed) {
       // This code was already activated on another device, which is exactly how
@@ -418,7 +368,7 @@ form.addEventListener("submit", async (e) => {
       // asking for the current one, locking the first device out. Keep it.
       showToast("🔐 Added to this device — password unchanged / تمت الإضافة بدون تغيير كلمة السر");
     } else {
-      showToast(isOnline ? "License activated! / تم التفعيل بنجاح" : "Activated in DEMO mode / تم التفعيل بالوضع التجريبي");
+      showToast("License activated! / تم التفعيل بنجاح");
       await askSetPassword(result.record);
     }
     await restoreCloudData(result.record.code);

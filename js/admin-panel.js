@@ -6,33 +6,16 @@
 // ============================================================
 
 import { appConfig } from './config.js';
-import { demoUsersAll, demoUsersSave, findDemoUser, demoAll as demoCodesAll } from './db.js';
+import { csvCell } from './validate.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // ---------- Auth guard: MUST be the first executable code ----------
 // Runs before anything else so no runtime error below can ever bypass login.
 const TOKEN = sessionStorage.getItem('dp_admin_token') || '';
-let IS_DEMO = !appConfig.isProduction && (sessionStorage.getItem('dp_demo_admin') === '1' || TOKEN.startsWith('demo-'));
-
-// In production, demo mode is completely disabled
-if (appConfig.isProduction && IS_DEMO) {
-  sessionStorage.removeItem('dp_demo_admin');
-  IS_DEMO = false;
-}
-
 if (!TOKEN) {
   window.location.href = 'admin-login.html';
   throw new Error('no admin token');
-}
-
-// Helper to block cloud API calls in demo mode
-function assertOnlineMode(featureName) {
-  if (IS_DEMO) {
-    showToast(`${featureName} يتطلب الوضع الأونلاين (Online Mode) — غير متاح في Demo Mode`, 'error');
-    return false;
-  }
-  return true;
 }
 
 // ---------- HTML escaping (XSS prevention) ----------
@@ -48,6 +31,12 @@ const esc = (s) =>
 const escAttr = (s) => esc(s).replace(/`/g, '&#96;');
 
 // ---------- Toast notifications ----------
+// Says so when the browser refuses, instead of leaving the admin with an old clipboard.
+async function copyText(text, done = 'Copied / تم النسخ') {
+  try { await navigator.clipboard.writeText(text); showToast(done, 'success'); }
+  catch { showToast('Could not copy — select the text and copy it / ما انتسخ، حدّد النص وانسخه', 'error'); }
+}
+
 function showToast(msg, type = 'success') {
   const container = document.getElementById('toastContainer') || (() => {
     const c = document.createElement('div');
@@ -118,12 +107,12 @@ const KIND_LABEL = {
   percent: 'Percent / نسبة',
 };
 
-const COUPON_KEY = 'dp_coupons';
-
 // ---------- State ----------
 let allUsers = [];
 let loading = false;
 let editId = null;
+// What the edited account has right now; saving sends only what differs.
+let editBase = null;
 let pendingCoupon = null;
 
 // ---------- DOM Elements ----------
@@ -257,25 +246,18 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// Initialize UI for demo/online mode
-const modeText = IS_DEMO ? 'OFFLINE / محلي (Demo)' : (appConfig.isProduction ? 'ONLINE / إنتاج' : 'ONLINE / تطوير');
-const modeColor = IS_DEMO ? '#ff9800' : '#CCFF00';
-const modeBorder = IS_DEMO ? '#ff980055' : '#CCFF0055';
-
+const modeText = appConfig.isProduction ? 'ONLINE / إنتاج' : 'ONLINE / تطوير';
 elements.modeBadge.textContent = modeText;
-elements.modeBadge.style.color = modeColor;
-elements.modeBadge.style.borderColor = modeBorder;
+elements.modeBadge.style.color = '#CCFF00';
+elements.modeBadge.style.borderColor = '#CCFF0055';
 // The admin JWT carries no email, and dp_current_user is the GYM user signed
 // in on this browser — not the admin. Show the configured admin address.
-elements.adminEmailDisplay.textContent = IS_DEMO
-  ? 'admin@gym.local (Demo)'
-  : (appConfig.adminEmail || 'Admin');
+elements.adminEmailDisplay.textContent = appConfig.adminEmail || 'Admin';
 
 // Logout handler
 elements.adminLogoutBtn.addEventListener('click', () => {
   sessionStorage.removeItem('dp_admin_token');
-  sessionStorage.removeItem('dp_demo_admin');
-  localStorage.removeItem('dp_current_user');
+  // dp_current_user is the gym account on this browser, not the admin's.
   window.location.href = 'index.html';
 });
 
@@ -286,9 +268,6 @@ elements.addUserBtn.addEventListener('click', openCreateUser);
 const API_BASE = appConfig.apiUrl || 'https://mwfbgucayjgbbvcyelbo.functions.supabase.co/gymos-api';
 
 async function api(path, opts = {}) {
-  // Demo mode never talks to the live API (drawer actions, messages and the
-  // health probes used to fire real requests with the fake demo token).
-  if (IS_DEMO) throw new Error('Demo mode — online only / وضع التجربة — يتطلب الاتصال');
   const res = await fetch(API_BASE + path, {
     ...opts,
     headers: {
@@ -299,9 +278,31 @@ async function api(path, opts = {}) {
     },
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    // A bare FORBIDDEN means the 12h admin token ran out; one that carries a
+    // message is a refused action (e.g. suspending the admin account itself).
+    if (data.error === 'FORBIDDEN' && !data.message) {
+      sessionStorage.removeItem('dp_admin_token');
+      window.location.href = 'admin-login.html';
+    }
+    const err = new Error(API_ERRORS[data.error] || data.message || data.error || `HTTP ${res.status}`);
+    err.code = data.error || `HTTP ${res.status}`;
+    throw err;
+  }
   return data;
 }
+
+const API_ERRORS = {
+  RATE_LIMITED: 'Too many requests, wait a minute / طلبات كثيرة، انتظر دقيقة ثم حاول',
+  INTERNAL_ERROR: 'Server error, try again / خطأ بالسيرفر، حاول مرة ثانية',
+  NOT_FOUND: 'Not found / غير موجود',
+  DUPLICATE: 'This code already exists / الرمز موجود مسبقاً',
+  ALREADY_USED: 'Already used / مستخدم من قبل',
+  ALREADY_UNLIMITED: 'Lifetime account, no days to change / حساب دائم، لا أيام لتعديلها',
+  SUSPENDED: 'Account is suspended / الحساب موقوف',
+  TOTP_INVALID: 'Wrong code / الرمز غير صحيح',
+  INVALID_DATE: 'Invalid date / تاريخ غير صحيح',
+};
 
 // ---------- Timestamp Helpers ----------
 const ts = (v) => {
@@ -343,8 +344,6 @@ function normalizeUser(u) {
     deviceLimit: st ? (st.deviceLimit != null ? st.deviceLimit : null) : (u.deviceLimit != null ? u.deviceLimit : null),
     codeState: st ? (st.codeState || null) : (u.codeState || null),
     days: u.days != null ? u.days : null,
-    password: u.password,
-    _demo: !!u._demo,
     _status: st,
   };
 }
@@ -381,136 +380,82 @@ function fmtSync(ms) {
   return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' })} ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
 }
 
-// ---------- Demo Helpers ----------
-async function demoGetUsers() {
-  return demoUsersAll();
-}
-
-async function demoCreateUser(data) {
-  if (findDemoUser(data.email)) throw new Error('Email already exists / البريد موجود مسبقاً');
-  const users = demoUsersAll();
-  users.push({ ...data, id: 'U' + Date.now().toString(36).toUpperCase(), createdAt: Date.now() });
-  demoUsersSave(users);
-  return users[users.length - 1];
-}
-
-async function demoUpdateUser(userId, updates) {
-  const users = demoUsersAll();
-  const i = users.findIndex(u => u.id === userId);
-  if (i === -1) throw new Error('User not found / المستخدم غير موجود');
-  users[i] = { ...users[i], ...updates };
-  demoUsersSave(users);
-  return users[i];
-}
-
-// ---------- Local Coupon Helpers ----------
-function localCoupons() {
-  try {
-    return JSON.parse(localStorage.getItem(COUPON_KEY)) || [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalCoupons(c) {
-  localStorage.setItem(COUPON_KEY, JSON.stringify(c));
-}
-
-function couponTierOf(k) {
-  return k === 'days_14' ? 'trial' : k === 'days_30' ? 'monthly' : k === 'days_365' ? 'yearly' : k === 'days_custom' ? 'monthly' : null;
-}
-
-function couponDaysOf(k, v) {
-  return k === 'days_14' ? 14 : k === 'days_30' ? 30 : k === 'days_365' ? 365 : k === 'days_custom' ? Math.max(1, parseInt(v, 10) || 0) : 0;
-}
-
 // ---------- Load Users ----------
+// allUsers is what the table lists (narrowed by the search box); directory is
+// every account loaded without a search, which the figures and the other
+// sections use — a search used to change "total accounts" and the charts.
+let directory = [];
+let directoryHasMore = false;
+const findAccount = (id) => allUsers.find(u => u.id === id) || directory.find(u => u.id === id) || null;
+
 let usersCursor = null;
 let usersHasMore = false;
+let usersLoading = false;
+let usersRequest = 0; // a newer list request makes an older reply irrelevant
+
+function usersNotice(icon, title, text) {
+  elements.usersTableBody.innerHTML = `
+    <tr>
+      <td colspan="10">
+        <div class="empty-state">
+          <span class="icon">${icon}</span>
+          <p class="empty-state-title">${esc(title)}</p>
+          <p class="empty-state-text">${esc(text)}</p>
+        </div>
+      </td>
+    </tr>`;
+}
 
 async function loadUsers(append = false) {
-  if (loading) return;
-  loading = true;
-  if (!append) {
-    elements.usersTableBody.innerHTML = `
-      <tr>
-        <td colspan="10">
-          <div class="empty-state">
-            <span class="icon">⏳</span>
-            <p class="empty-state-title">Loading users...</p>
-            <p class="empty-state-text">جاري تحميل قائمة المستخدمين</p>
-          </div>
-        </td>
-      </tr>`;
-  }
-
-  let data, statsRes;
+  if (append && (usersLoading || !usersHasMore)) return;
+  const request = ++usersRequest;
+  usersLoading = true;
+  if (!append) usersNotice('⏳', 'Loading users...', 'جاري تحميل قائمة المستخدمين');
   try {
-    if (IS_DEMO) throw new Error('demo');
-    const params = new URLSearchParams();
-    if (usersCursor) params.set('cursor', usersCursor);
-    params.set('perPage', '200');
+    const params = new URLSearchParams({ perPage: '200' });
+    if (append && usersCursor) params.set('cursor', usersCursor);
     const search = elements.searchInput.value.trim();
     if (search) params.set('q', search);
     // Status is filtered client-side in renderUsers() from the composer status
     // (code row = licence truth); the server's status filter reads metadata only.
-
-    const [apiRes, stats] = await Promise.all([
+    const [page, stats] = await Promise.all([
       api(`/api/users?${params.toString()}`),
       api('/api/admin/backup?scope=stats').catch(() => null),
     ]);
-    data = apiRes;
-    statsRes = stats;
-    usersHasMore = data.hasMore === true;
-    usersCursor = data.nextCursor || null;
-    const users = (data.data || []).map(u => normalizeUser({ ...u, _demo: false }));
-    attachGymStats(users, (statsRes && statsRes.stats) || []);
-    if (append) allUsers.push(...users); else allUsers = users;
+    if (request !== usersRequest) return;
+    usersHasMore = page.hasMore === true;
+    usersCursor = page.nextCursor || null;
+    const users = (page.data || []).map(normalizeUser);
+    attachGymStats(users, (stats && stats.stats) || []);
+    allUsers = append ? [...allUsers, ...users] : users;
+    if (search) {
+      const fresh = new Map(users.map(u => [u.id, u]));
+      directory = directory.map(u => fresh.get(u.id) || u);
+    } else {
+      directory = allUsers;
+      directoryHasMore = usersHasMore;
+    }
+    if (stats) { V2_CACHE.stats = stats.stats || []; V2_CACHE.statsAt = Date.now(); }
+    renderUsers(allUsers);
+    updateStats(directory);
+    refreshAccountView();
   } catch (err) {
-    if (!IS_DEMO) {
-      console.log('Admin API error:', err.message);
-      if (/(401|403|FORBIDDEN|UNAUTHORIZED)/i.test(err.message || '')) {
-        sessionStorage.removeItem('dp_admin_token');
-        window.location.href = 'admin-login.html';
-        return;
-      }
-      if (!append) {
-        allUsers = [];
-        elements.usersTableBody.innerHTML = `
-          <tr>
-            <td colspan="10">
-              <div class="empty-state">
-                <span class="icon">⚠️</span>
-                <p class="empty-state-title">API Error / خطأ في الاتصال</p>
-                <p class="empty-state-text">${esc(err.message)} — راجع الاتصال / أعد تسجيل الدخول</p>
-              </div>
-            </td>
-          </tr>`;
-      }
-      loading = false;
+    if (request !== usersRequest) return;
+    if (/(401|403|FORBIDDEN|UNAUTHORIZED)/i.test(err.code || err.message || '')) {
+      sessionStorage.removeItem('dp_admin_token');
+      window.location.href = 'admin-login.html';
       return;
     }
-    const users = (await demoGetUsers()).map(u => normalizeUser({ ...u, _demo: true }));
-    if (append) allUsers.push(...users); else allUsers = users;
+    if (append) { showToast('Could not load more users / تعذر تحميل المزيد', 'error'); return; }
+    allUsers = [];
+    usersNotice('⚠️', 'API Error / خطأ في الاتصال', `${err.message} — راجع الاتصال / أعد تسجيل الدخول`);
+  } finally {
+    if (request === usersRequest) usersLoading = false;
   }
-
-  if (!append) {
-    renderUsers(allUsers);
-    updateStats(allUsers);
-  } else {
-    // Append mode: just render the new users
-    const startIdx = allUsers.length - (data?.data?.length || 0);
-    const newUsers = allUsers.slice(startIdx);
-    appendUsersToTable(newUsers);
-    updateStats(allUsers);
-  }
-  loading = false;
 }
 
-function appendUsersToTable(users) {
-  const tbody = elements.usersTableBody;
-  if (!tbody) return;
-  const rows = users.map(u => `
+function userRow(u) {
+  return `
     <tr class="hover:bg-[#171717]/50 transition-colors" data-open-account="${escAttr(u.id || '')}" style="cursor:pointer;" title="Open Account Detail Center / فتح مركز تفاصيل الحساب">
       <td>
         <div class="flex items-center gap-2">
@@ -541,10 +486,7 @@ function appendUsersToTable(users) {
             : `<button class="btn btn-warning btn-sm" data-action="suspend" data-id="${escAttr(u.id)}">⏸️ Suspend / تعليق</button>`}
         </div>
       </td>
-    </tr>`).join('');
-  tbody.insertAdjacentHTML('beforeend', rows);
-  
-  // Event delegation on table body handles all actions — no per-row binding needed
+    </tr>`;
 }
 
 // ---------- Render Users ----------
@@ -580,7 +522,7 @@ function renderUsers(users) {
   const st = elements.statusFilter.value;
   let list = users;
 
-  if (q) list = list.filter(u => (u.email || '').toLowerCase().includes(q) || (u.name || '').toLowerCase().includes(q) || (u.id || '').toLowerCase().includes(q));
+  if (q) list = list.filter(u => (u.email || '').toLowerCase().includes(q) || (u.name || '').toLowerCase().includes(q) || (u.gym_name || '').toLowerCase().includes(q) || (u.id || '').toLowerCase().includes(q));
 
   if (st !== 'all') {
     const now = Date.now();
@@ -595,51 +537,12 @@ function renderUsers(users) {
   }
 
   if (!list.length) {
-    elements.usersTableBody.innerHTML = `
-      <tr>
-        <td colspan="10">
-          <div class="empty-state">
-            <span class="icon">👤</span>
-            <p class="empty-state-title">No users found / لا توجد مستخدمين</p>
-            <p class="empty-state-text">Try adjusting your filters / حاول تعديل الفلاتر</p>
-          </div>
-        </td>
-      </tr>`;
+    usersNotice('👤', 'No users found / لا توجد مستخدمين', 'Try adjusting your filters / حاول تعديل الفلاتر');
     return;
   }
 
-  elements.usersTableBody.innerHTML = list.map(u => `
-    <tr class="hover:bg-[#171717]/50 transition-colors" data-open-account="${escAttr(u.id || '')}" style="cursor:pointer;" title="Open Account Detail Center / فتح مركز تفاصيل الحساب">
-      <td>
-        <div class="flex items-center gap-2">
-          <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0" style="background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);">${esc((u.name || '?').charAt(0).toUpperCase())}</div>
-          <div style="min-width:0;">
-            <span>${esc(u.name || '—')}</span>
-            <span class="subline">${esc([u.created ? 'Created ' + fmtDay(u.created) : '', u.lastSignIn ? 'Login ' + fmtDay(u.lastSignIn) : ''].filter(Boolean).join(' · '))}</span>
-          </div>
-        </div>
-      </td>
-      <td class="font-headline text-sm" style="color: var(--accent);">${esc(u.gym_name || '—')}</td>
-      <td class="font-mono text-sm" style="color: var(--accent);">${esc(u.email || '—')}</td>
-      <td class="font-mono text-xs opacity-70" title="${escAttr(u.id || '')}">${esc(shortId(u.id))}</td>
-      <td>${esc(TIER_LABEL[u.subscription] || u.subscription || 'None')}</td>
-      <td class="whitespace-nowrap">${expiryText(u)}</td>
-      <td class="text-center font-mono text-sm">${(u._gymCodes || []).length ? u._members : '<span class="opacity-40">—</span>'}</td>
-      <td class="text-xs whitespace-nowrap">${(u._gymCodes || []).length && u._lastSync ? fmtSync(u._lastSync) : '<span class="opacity-40">—</span>'}</td>
-      <td>${tierBadge(u)}</td>
-      <td>
-        <div class="flex gap-1 flex-wrap justify-end">
-          <button class="btn btn-secondary btn-sm" data-action="viewdata" data-id="${escAttr(u.id)}" title="عرض بيانات السحابة لهذا الحساب">👁 View / بيانات</button>
-          <button class="btn btn-secondary btn-sm" data-action="backup" data-id="${escAttr(u.id)}" title="تنزيل نسخة JSON من بيانات الحساب">⬇ Backup / نسخ</button>
-          <button class="btn btn-secondary btn-sm" data-action="restore" data-id="${escAttr(u.id)}" title="استعادة بيانات من ملف JSON">⬆ Restore / استعادة</button>
-          <button class="btn btn-secondary btn-sm" data-action="edit" data-id="${escAttr(u.id)}">✎ Edit / تعديل</button>
-          <button class="btn btn-secondary btn-sm" data-action="send-reset" data-email="${escAttr(u.email || '')}" title="إرسال رابط إعادة تعيين كلمة السر إلى بريد المستخدم">🔑 Reset Mail / رابط كلمة السر</button>
-          ${u.status === 'suspended'
-            ? `<button class="btn btn-success btn-sm" data-action="activate" data-id="${escAttr(u.id)}">▶️ Activate / تفعيل</button>`
-            : `<button class="btn btn-warning btn-sm" data-action="suspend" data-id="${escAttr(u.id)}">⏸️ Suspend / تعليق</button>`}
-        </div>
-      </td>
-    </tr>`).join('');
+  // Event delegation on the table body handles every action.
+  elements.usersTableBody.innerHTML = list.map(userRow).join('');
 }
 
 function updateStats(users) {
@@ -649,7 +552,7 @@ function updateStats(users) {
   const trial = users.filter(u => (u.subStatus === 'trial' || (u.plan === 'trial' && u.subStatus !== 'expired')) && u.status !== 'suspended').length;
   const expired = users.filter(u => u.subscription !== 'none' && u.subscription !== 'lifetime' && u.subEnd && u.subEnd <= now).length;
 
-  elements.statTotal.textContent = users.length;
+  elements.statTotal.textContent = users.length + (directoryHasMore ? '+' : '');
   elements.statActive.textContent = active;
   elements.statTrial.textContent = trial;
   elements.statExpired.textContent = expired;
@@ -657,47 +560,40 @@ function updateStats(users) {
 }
 
 // ---------- Subscription Preview ----------
+const formDays = () => Math.max(0, parseInt(elements.userDays.value, 10) || 0);
+const tierHasDays = (tier) => tier !== 'lifetime' && tier !== 'none';
+
 function previewText() {
   const tier = elements.userSubType.value;
+  const days = formDays();
+  if (editBase && !pendingCoupon && tier === editBase.tier && (!tierHasDays(tier) || days === editBase.days)) {
+    return 'Subscription unchanged / الاشتراك بدون تغيير';
+  }
   if (tier === 'lifetime') return 'Lifetime — never expires / مدى الحياة — لا ينتهي';
   if (tier === 'none') return 'No subscription / بدون اشتراك';
-  const days = parseInt(elements.userDays.value) || DEFAULT_DAYS[tier] || 30;
-  const end = Date.now() + days * 86400000;
-  return `${days} days → ${new Date(end).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric', year: 'numeric' })}  (${days} يوم)`;
+  const end = new Date(Date.now() + days * 86400000);
+  return `${days} days → ${end.toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric', year: 'numeric' })}  (${days} يوم)`;
 }
 
 function refreshPreview() {
-  if (elements.userSubType.value === 'lifetime' || elements.userSubType.value === 'none') {
-    elements.userDays.disabled = true;
-  } else {
-    elements.userDays.disabled = false;
-  }
+  elements.userDays.disabled = !tierHasDays(elements.userSubType.value);
   elements.subPreview.textContent = previewText();
 }
 
-window._setDays = (d) => {
-  elements.userDays.value = d;
-  refreshPreview();
-};
-
-window._setCodeDays = (d) => {
-  elements.codeDays.value = d;
-};
-
 elements.userSubType.addEventListener('change', () => {
-  if (elements.userSubType.value !== 'lifetime' && elements.userSubType.value !== 'none') {
-    elements.userDays.value = parseInt(elements.userDays.value) || DEFAULT_DAYS[elements.userSubType.value] || 30;
-  }
+  const tier = elements.userSubType.value;
+  elements.userDays.value = editBase && tier === editBase.tier ? editBase.days : DEFAULT_DAYS[tier];
   refreshPreview();
 });
 
 elements.userDays.addEventListener('input', refreshPreview);
 
-// Quick-set day buttons for user modal
+// The "+N" buttons add to what an existing customer has left; for a new
+// account they pick the length.
 document.querySelectorAll('[data-days]').forEach(btn => {
   btn.addEventListener('click', () => {
-    const days = parseInt(btn.dataset.days);
-    elements.userDays.value = days;
+    if (elements.userDays.disabled) return;
+    elements.userDays.value = parseInt(btn.dataset.days, 10) + (editBase ? formDays() : 0);
     refreshPreview();
   });
 });
@@ -713,6 +609,7 @@ document.querySelectorAll('[data-code-days]').forEach(btn => {
 // ---------- Modal: Create / Edit User ----------
 function openCreateUser() {
   editId = null;
+  editBase = null;
   elements.userModalTitleText.textContent = 'Add User / إضافة مستخدم';
   elements.passwordRow.classList.remove('hidden');
   elements.userPassword.required = true;
@@ -729,7 +626,7 @@ function openCreateUser() {
 }
 
 function editUser(id) {
-  const u = allUsers.find(x => x.id === id);
+  const u = findAccount(id);
   if (!u) return;
   editId = id;
   elements.userModalTitleText.textContent = 'Edit Subscription / تعديل الاشتراك';
@@ -741,8 +638,13 @@ function editUser(id) {
   // An expired account still has a plan — preselect it instead of "none"
   const cur = u.subscription === 'expired' ? u.plan : u.subscription;
   const tier = ['trial', 'monthly', 'yearly', 'lifetime', 'none'].includes(cur) ? cur : 'none';
+  // The days field is the REMAINING time. It used to be prefilled with 30, so
+  // saving a renamed account silently reset its subscription to 30 days.
+  editBase = { tier, days: tierHasDays(tier) && u.subEnd ? Math.max(0, Math.ceil((u.subEnd - Date.now()) / 86400000)) : 0 };
   elements.userSubType.value = tier;
-  elements.userDays.value = u.days || (tier === 'yearly' ? 365 : tier === 'trial' ? 14 : tier === 'lifetime' ? 0 : 30);
+  elements.userDays.value = editBase.days;
+  elements.couponCode.value = '';
+  elements.couponResult.textContent = '';
   elements.submitUserBtn.textContent = 'Save Changes / حفظ';
   elements.couponSection.classList.remove('hidden');
   pendingCoupon = null;
@@ -791,102 +693,82 @@ elements.couponModal.addEventListener('click', (e) => {
 });
 
 // ---------- Save User (Create or Edit) ----------
+/** The /actions calls that turn the account's subscription into the form's. */
+function licenceOps(base, tier, days, couponUsed) {
+  const tierChanged = tier !== base.tier;
+  if (!tierHasDays(tier)) {
+    if (!tierChanged) return [];
+    return [tier === 'lifetime' ? { op: 'set_unlimited' } : { op: 'terminate' }];
+  }
+  if (!tierChanged && days === base.days && !couponUsed) return [];
+  return [...(tierChanged ? [{ op: 'set_plan', tier }] : []), { op: 'set_remaining', days }];
+}
+
+async function saveEditedUser(id, base, { name, tier, days, coupon }) {
+  if (coupon) {
+    try { await apiRedeemCoupon(coupon, id); } catch (err) {
+      throw new Error((err.message || 'Coupon could not be redeemed') + ' / تعذر استخدام الكوبون', { cause: err });
+    }
+  }
+  try {
+    // Licence changes go through the audited /actions ops: they update the
+    // code row (the licence truth) as well as the metadata mirror.
+    for (const action of licenceOps(base, tier, days, !!coupon)) {
+      await api('/api/admin/users/' + encodeURIComponent(id) + '/actions', { method: 'POST', body: JSON.stringify(action) });
+    }
+    const before = findAccount(id);
+    if (!before || (before.name || '') !== name) {
+      await api('/api/users/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ name }) });
+    }
+  } catch (err) {
+    if (coupon) await apiReleaseCoupon(coupon, id).catch(e => console.warn('coupon release failed', e));
+    throw err;
+  }
+}
+
 elements.userForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (loading) return;
 
+  const id = editId;
+  const isNew = id === null;
   const name = elements.userName.value.trim();
   const email = elements.userEmail.value.trim().toLowerCase();
   const password = elements.userPassword.value;
   const tier = elements.userSubType.value;
-  const days = parseInt(elements.userDays.value) || DEFAULT_DAYS[tier] || 0;
+  const days = tierHasDays(tier) ? formDays() : 0;
 
   if (!name || !email) {
     elements.userModalMsg.textContent = 'Name and email are required / الاسم والبريد مطلوبان';
     return;
   }
-  if (editId === null && password.length < 8) {
+  if (isNew && password.length < 8) {
     elements.userModalMsg.textContent = 'Password must be 8+ characters / 8 أحرف على الأقل';
+    return;
+  }
+  if (isNew && tierHasDays(tier) && days < 1) {
+    elements.userModalMsg.textContent = 'Enter the number of days / أدخل عدد الأيام';
     return;
   }
 
   loading = true;
   elements.userModalMsg.textContent = '';
   elements.submitUserBtn.disabled = true;
-
-  const now = Date.now();
-  const subEnd = tier === 'lifetime' ? now + 36500 * 86400000 : tier === 'none' ? null : now + days * 86400000;
-  const subscription = {
-    tier,
-    days: tier === 'lifetime' || tier === 'none' ? 0 : days,
-  };
-
-  // Claim coupon first (if any) — atomic redeem
-  let claimedCoupon = null;
-  if (pendingCoupon) {
-    try {
-      await apiRedeemCoupon(pendingCoupon, editId || 'pending');
-      claimedCoupon = { code: pendingCoupon, userId: editId || 'pending' };
-    } catch (err) {
-      elements.userModalMsg.textContent = (err.message || 'Coupon could not be redeemed') + ' / الكوبون مستخدم بالفعل';
-      loading = false;
-      elements.submitUserBtn.disabled = false;
-      return;
-    }
-  }
-
-  let savedId = editId;
   try {
-    if (editId === null) {
-      if (IS_DEMO) {
-        const created = await demoCreateUser({
-          name, email, password, status: 'active',
-          subscription: tier === 'none' ? 'none' : (tier === 'lifetime' ? 'active' : tier),
-          subStart: now, subEnd, subTier: tier, days: subscription.days,
-          lastLogin: null,
-        });
-        savedId = created && created.id;
-        if (claimedCoupon) claimedCoupon.userId = savedId || 'pending';
-      } else {
-        const created = await api('/api/users', {
-          method: 'POST',
-          body: JSON.stringify({ email, password, full_name: name, subscription }),
-        });
-        savedId = created && created.id;
-        if (claimedCoupon) claimedCoupon.userId = savedId || 'pending';
-      }
+    if (isNew) {
+      await api('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({ email, password, full_name: name, subscription: { tier, days } }),
+      });
     } else {
-      if (IS_DEMO) {
-        await demoUpdateUser(editId, {
-          name,
-          subscription: tier === 'none' ? 'none' : (tier === 'lifetime' ? 'active' : tier),
-          subStart: (allUsers.find(x => x.id === editId) || {}).subStart || now,
-          subEnd, subTier: tier, days: subscription.days, status: 'active',
-        });
-      } else {
-        // Licence changes go through the audited /actions ops: they update the
-        // code row (the licence truth) as well as the metadata mirror.
-        const act = (op, extra) => api('/api/admin/users/' + encodeURIComponent(editId) + '/actions', {
-          method: 'POST', body: JSON.stringify({ op, ...(extra || {}) }),
-        });
-        if (tier === 'lifetime') await act('set_unlimited');
-        else if (tier === 'none') await act('terminate');
-        else { await act('set_plan', { tier }); await act('set_remaining', { days }); }
-        const before = allUsers.find(x => x.id === editId);
-        if (!before || (before.name || '') !== name) {
-          await api('/api/users/' + encodeURIComponent(editId), { method: 'PATCH', body: JSON.stringify({ name }) });
-        }
-      }
+      await saveEditedUser(id, editBase, { name, tier, days, coupon: pendingCoupon });
     }
-    elements.userModal.classList.add('hidden');
-    pendingCoupon = null;
+    closeUserModal();
+    dropLicenceCaches();
     await loadUsers();
-    showToast(editId === null ? 'User created successfully / تم إنشاء المستخدم بنجاح' : 'User updated successfully / تم تحديث المستخدم بنجاح', 'success');
+    showToast(isNew ? 'User created successfully / تم إنشاء المستخدم بنجاح' : 'User updated successfully / تم تحديث المستخدم بنجاح', 'success');
   } catch (err) {
     console.error(err);
-    if (claimedCoupon) {
-      try { await apiReleaseCoupon(claimedCoupon.code, claimedCoupon.userId); } catch (e) { console.warn('coupon release failed', e); }
-    }
     elements.userModalMsg.textContent = err.message || 'Failed / فشل';
   } finally {
     loading = false;
@@ -952,11 +834,6 @@ function triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-function csvCell(v) {
-  const s = v == null ? '' : String(v);
-  return /["\n,]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-}
-
 /** headers: string[], rows: any[][] */
 async function exportTableRows(filenameBase, headers, rows, ext) {
   if (ext === 'csv') {
@@ -993,7 +870,7 @@ function codeExportRows(codes) {
 
 async function exportCodesXLSX() {
   try {
-    const codes = IS_DEMO ? demoCodesAll() : await v2FetchCodes(true);
+    const codes = await v2FetchCodes(true);
     const { headers, rows } = codeExportRows(codes);
     await exportTableRows('gymos-codes', headers, rows, 'xlsx');
     showToast('Codes exported to Excel / تم تصدير الأكواد إلى Excel', 'success');
@@ -1005,7 +882,7 @@ async function exportCodesXLSX() {
 
 async function exportCodesCSV() {
   try {
-    const codes = IS_DEMO ? demoCodesAll() : await v2FetchCodes(true);
+    const codes = await v2FetchCodes(true);
     const { headers, rows } = codeExportRows(codes);
     await exportTableRows('gymos-codes', headers, rows, 'csv');
     showToast('Codes exported to CSV / تم تصدير الأكواد إلى CSV', 'success');
@@ -1023,15 +900,12 @@ document.getElementById('exportCodesCsvBtn')?.addEventListener('click', exportCo
 
 // ---------- Cloud data: View / Backup / Restore (Phase C) ----------
 function findGymUser(id) {
-  return allUsers.find(u => u.id === id) || null;
+  return findAccount(id);
 }
 
-// Demo/offline mode has no server gyms, and an account without a bound code
-// has nothing to fetch. Returns the user's codes, or null after explaining why.
+// An account without a bound code has nothing to fetch. Returns the user's codes, or null after explaining why.
 function gymCodesFor(u) {
   if (!u) { showToast('User not found / المستخدم غير موجود', 'error'); return null; }
-  if (!assertOnlineMode('بيانات السحابة')) return null;
-  if (u._demo) { showToast('Demo users have no cloud data / مستخدمو Demo ليس لديهم بيانات سحابية', 'error'); return null; }
   const codes = u._gymCodes || [];
   if (!codes.length) { showToast('No activation code bound to this account / لا يوجد كود مرتبط بهذا الحساب', 'error'); return null; }
   return codes;
@@ -1158,6 +1032,28 @@ async function backupUserData(id) {
   }
 }
 
+/** Which of this account's codes a backup file is for, and the gym data in it.
+ *  Accepts our per-user export, the full dump, a pre-restore snapshot, the
+ *  app's own backup file and a bare gym-data object. A file that belongs to other codes returns no data —
+ *  restoring it would overwrite another customer's gym. */
+function pickRestoreSource(parsed, codes) {
+  if (parsed.kind === 'pre-restore-snapshot') {
+    return codes.includes(parsed.code) ? { code: parsed.code, data: parsed.data } : { code: null, data: null };
+  }
+  if (!Array.isArray(parsed.codes)) { // the app's own export wraps the data
+    return { code: codes[0], data: Array.isArray(parsed.data?.members) ? parsed.data : parsed };
+  }
+  const rows = [
+    ...parsed.codes.flatMap(e => (e?.code?.code ? (e.gyms || []).map(g => ({ ...g, code: e.code.code })) : [])),
+    ...(Array.isArray(parsed.gyms) ? parsed.gyms : []),
+  ];
+  for (const code of codes) {
+    const mine = rows.filter(g => g?.code === code);
+    if (mine.length) return { code, data: (mine.find(g => !g.device_id) || mine[0]).data };
+  }
+  return { code: null, data: null };
+}
+
 async function restoreUserData(id) {
   const u = findGymUser(id);
   const codes = gymCodesFor(u);
@@ -1177,37 +1073,14 @@ async function restoreUserData(id) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       showToast('Unsupported file shape / شكل الملف غير مدعوم', 'error'); return;
     }
-    // Accept either our own export ({ codes: [...] }), the FULL dump
-    // ({ generatedAt, codes: [toRecord], gyms: [rows], users, … } — v1.4.9,
-    // QA A5: the full dump used to be rejected by this tool), or a raw
-    // gym-data object.
-    let targetCode = codes[0];
-    let data = null;
-    if (Array.isArray(parsed.codes)) {
-      // Full-dump entries are flat toRecord objects ({code: 'X', …});
-      // per-code exports are nested ({code: {code: 'X'}, gyms: [...]}).
-      const flat = parsed.codes.find(e => e?.code && typeof e.code === 'string');
-      const entry = flat
-        ? (parsed.gyms || []).length ? { code: { code: codes.find(c => parsed.gyms.some(g => g.code === c)) || flat.code }, gyms: (parsed.gyms || []).filter(g => codes.includes(g.code)) } : null
-        : parsed.codes.find(e => codes.includes(e?.code?.code)) || parsed.codes[0];
-      if (entry) {
-        targetCode = entry?.code?.code || targetCode;
-        const rows = entry.gyms || [];
-        data = (rows.find(g => g.device_id === '') || rows[0])?.data || null;
-      }
-      if (data == null && Array.isArray(parsed.gyms)) {
-        // full-dump fallback: shared (device_id '') row for one of this account's codes
-        const row = parsed.gyms.find(g => codes.includes(g.code) && g.device_id === '') || parsed.gyms.find(g => codes.includes(g.code));
-        if (row) { targetCode = row.code; data = row.data || null; }
-      }
-    } else {
-      data = parsed;
+    const { code: targetCode, data } = pickRestoreSource(parsed, codes);
+    if (!targetCode) {
+      showToast('This file belongs to another account / الملف يخص حساباً آخر', 'error'); return;
     }
-    if (!data || typeof data !== 'object' || Array.isArray(data)
-      || (data.members != null && !Array.isArray(data.members))) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.members)) {
       showToast('No gym data inside this file / لا توجد بيانات داخل الملف', 'error'); return;
     }
-    const newCount = Array.isArray(data.members) ? data.members.length : 0;
+    const newCount = data.members.length;
 
     // Show BOTH sides in the confirmation, and keep the server's current copy
     // around for the pre-restore snapshot.
@@ -1216,7 +1089,11 @@ async function restoreUserData(id) {
       const res = await api(`/api/admin/backup?scope=code&code=${encodeURIComponent(targetCode)}`);
       const rows = res.gyms || [];
       current = (rows.find(g => g.device_id === '') || rows[0])?.data ?? null;
-    } catch { /* offline — the warning below still stands */ }
+    } catch (err) {
+      // No copy of what is there now means no way back — don't replace it.
+      showToast('Restore stopped — could not read the current data / أُوقفت الاستعادة، تعذر قراءة البيانات الحالية: ' + err.message, 'error');
+      return;
+    }
     const curCount = Array.isArray(current?.members) ? current.members.length : 0;
 
     const confirmed = await showConfirm({
@@ -1242,7 +1119,6 @@ async function restoreUserData(id) {
       // 2) then the actual replace
       await api('/api/admin/backup', { method: 'PUT', body: JSON.stringify({ code: targetCode, data }) });
       showToast('Restored / تمت الاستعادة بنجاح', 'success');
-      loading = false;
       await loadUsers();
     } catch (err) {
       showToast('Restore failed: ' + err.message, 'error');
@@ -1275,7 +1151,6 @@ elements.usersTableBody.addEventListener('click', async (e) => {
 
   // Email the user a branded password-reset link (GoTrue recovery via SMTP).
   if (action === 'send-reset') {
-    if (IS_DEMO) { showToast('Demo mode — no email sent / وضع التجربة — لا إيميل', 'error'); return; }
     const email = btn.dataset.email || '';
     if (!email) { showToast('No email on this account / لا يوجد بريد لهذا الحساب', 'error'); return; }
     const confirmedReset = await showConfirm({
@@ -1319,25 +1194,17 @@ elements.usersTableBody.addEventListener('click', async (e) => {
   loading = true;
   let updated = false;
   try {
-    if (IS_DEMO) {
-      await demoUpdateUser(id, { status: isSuspend ? 'suspended' : 'active' });
-      updated = true;
-    } else {
-      // The /actions op also mirrors the suspension onto every owned code,
-      // so the user cannot keep signing in with an activation code.
-      await api('/api/admin/users/' + encodeURIComponent(id) + '/actions', {
-        method: 'POST',
-        body: JSON.stringify({ op: isSuspend ? 'suspend' : 'reactivate' }),
-      });
-      updated = true;
-    }
+    // The /actions op also mirrors the suspension onto every owned code,
+    // so the user cannot keep signing in with an activation code.
+    await api('/api/admin/users/' + encodeURIComponent(id) + '/actions', {
+      method: 'POST',
+      body: JSON.stringify({ op: isSuspend ? 'suspend' : 'reactivate' }),
+    });
+    updated = true;
   } catch (err) {
     console.error(err);
     showToast('Action failed: ' + err.message, 'error');
   }
-  // Release the flag BEFORE refreshing: loadUsers() early-returns while
-  // loading is true, which silently left the table stale after every
-  // suspend/activate until the admin hit Refresh by hand.
   loading = false;
   if (updated) {
     await loadUsers();
@@ -1350,33 +1217,17 @@ let searchDebounce = null;
 elements.searchInput.addEventListener('input', () => {
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(() => {
-    usersCursor = null;
-    usersHasMore = false;
-    loadUsers(false);
+    loadUsers();
   }, 300);
 });
-elements.statusFilter.addEventListener('change', () => {
-  usersCursor = null;
-  usersHasMore = false;
-  loadUsers(false);
-});
-elements.refreshBtn.addEventListener('click', () => {
-  usersCursor = null;
-  usersHasMore = false;
-  loadUsers(false);
-});
+elements.statusFilter.addEventListener('change', () => renderUsers(allUsers));
+elements.refreshBtn.addEventListener('click', () => loadUsers());
 
 // Load more users on scroll (infinite scroll)
-let scrollLoading = false;
 window.addEventListener('scroll', () => {
-  if (scrollLoading || !usersHasMore || loading) return;
-  const scrollTop = window.scrollY || document.documentElement.scrollTop;
-  const scrollHeight = document.documentElement.scrollHeight;
-  const clientHeight = document.documentElement.clientHeight;
-  if (scrollTop + clientHeight >= scrollHeight - 200) {
-    scrollLoading = true;
-    loadUsers(true).finally(() => { scrollLoading = false; });
-  }
+  if (!usersHasMore || usersLoading) return;
+  const { scrollTop, scrollHeight, clientHeight } = document.documentElement;
+  if (scrollTop + clientHeight >= scrollHeight - 200) loadUsers(true);
 });
 
 // ============================================================
@@ -1411,11 +1262,7 @@ async function loadCodes(keepPage) {
   if (keepPage !== true && elements.codeListBody) elements.codeListBody.innerHTML = `<tr><td colspan="7"><div class="skeleton" style="height:1.2rem;margin:.5rem 0;"></div><div class="skeleton" style="height:1.2rem;margin:.5rem 0;"></div><div class="skeleton" style="height:1.2rem;margin:.5rem 0;"></div></td></tr>`;
   let rows = [];
   try {
-    if (IS_DEMO) {
-      rows = demoCodesAll();
-    } else {
-      rows = [...await v2FetchCodes(keepPage !== true)];
-    }
+    rows = [...await v2FetchCodes(keepPage !== true)];
   } catch (err) {
     elements.codeListBody.innerHTML = `<tr><td colspan="7" style="color: var(--danger);">${esc(err.message || 'Could not load codes')}</td></tr>`;
     if (elements.codeCountBadge) elements.codeCountBadge.textContent = '—';
@@ -1503,8 +1350,7 @@ elements.codeListBody.addEventListener('click', async (e) => {
   const code = btn.dataset.code;
 
   if (action === 'copy') {
-    await navigator.clipboard.writeText(code);
-    showToast('Code copied / تم نسخ الكود', 'success');
+    await copyText(code, 'Code copied / تم نسخ الكود');
     return;
   }
 
@@ -1530,19 +1376,10 @@ elements.codeListBody.addEventListener('click', async (e) => {
 
   btn.disabled = true;
   try {
-    if (IS_DEMO) {
-      const list = demoCodesAll();
-      const item = list.find(c => c.code === code);
-      if (item) {
-        item.revoked = isRevoke;
-        localStorage.setItem('dp_demo_codes', JSON.stringify(list));
-      }
-    } else {
-      await api('/api/codes/' + encodeURIComponent(code) + '/revoke', {
-        method: 'PATCH',
-        body: JSON.stringify({ revoked: isRevoke }),
-      });
-    }
+    await api('/api/codes/' + encodeURIComponent(code) + '/revoke', {
+      method: 'PATCH',
+      body: JSON.stringify({ revoked: isRevoke }),
+    });
     await loadCodes();
     showToast(isRevoke ? 'Code revoked / تم إلغاء الكود' : 'Code restored / تم استعادة الكود', 'success');
   } catch (err) {
@@ -1575,13 +1412,20 @@ elements.codeLoadMoreBtn?.addEventListener('click', () => {
 });
 
 // Create code modal
+const CODE_DAYS = { monthly: 60, yearly: 365, lifetime: 0 };
+function syncCodeDays() {
+  elements.codeDays.value = CODE_DAYS[elements.codeTier.value] ?? 30;
+  elements.codeDays.disabled = elements.codeTier.value === 'lifetime';
+}
+elements.codeTier.addEventListener('change', syncCodeDays);
+
 elements.addCodeBtn.addEventListener('click', () => {
   elements.codeForm.reset();
   elements.codeModalMsg.textContent = '';
   elements.codeResult.classList.add('hidden');
   elements.codeCustom.value = '';
   elements.codeTier.value = 'monthly';
-  elements.codeDays.value = 60;
+  syncCodeDays();
   elements.codeDeviceLimit.value = 3;
   elements.codeOwner.value = '';
   elements.codeNote.value = '';
@@ -1595,8 +1439,7 @@ elements.codeForm.addEventListener('submit', async (e) => {
 
   const custom = elements.codeCustom.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
   const tier = elements.codeTier.value;
-  const daysRaw = parseInt(elements.codeDays.value) || 0;
-  const days = daysRaw > 0 ? daysRaw : tier === 'lifetime' ? 0 : tier === 'yearly' ? 365 : 30;
+  const days = tier === 'lifetime' ? 0 : parseInt(elements.codeDays.value, 10) || DEFAULT_DAYS[tier] || 30; // 0 = auto by plan
   const deviceLimit = parseInt(elements.codeDeviceLimit.value) || 3;
   const owner = elements.codeOwner.value.trim().toLowerCase();
   const note = elements.codeNote.value.trim();
@@ -1607,35 +1450,10 @@ elements.codeForm.addEventListener('submit', async (e) => {
 
   try {
     let result;
-    if (IS_DEMO) {
-      const list = demoCodesAll();
-      const code = custom || (() => {
-        const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        let c;
-        do { c = Array.from({ length: 6 }, () => ALPHA[Math.floor(Math.random() * ALPHA.length)]).join(''); }
-        while (list.some(x => x.code === c));
-        return c;
-      })();
-      if (list.some(x => x.code === code)) throw new Error('Code already exists / الكود موجود مسبقاً');
-
-      const item = {
-        id: code, code, tier, days,
-        owner, note,
-        used: false, revoked: false,
-        createdAt: Date.now(),
-        data_enabled: true, sync_enabled: true,
-        device_limit: deviceLimit,
-        devices: [],
-      };
-      list.unshift(item);
-      localStorage.setItem('dp_demo_codes', JSON.stringify(list));
-      result = { code, ...item };
-    } else {
-      result = await api('/api/codes', {
-        method: 'POST',
-        body: JSON.stringify({ custom: custom || '', tier, days, device_limit: deviceLimit, owner, note }),
-      });
-    }
+    result = await api('/api/codes', {
+      method: 'POST',
+      body: JSON.stringify({ custom: custom || '', tier, days, device_limit: deviceLimit, owner, note }),
+    });
 
     // Show result with copy + WhatsApp
     elements.codeResultValue.textContent = result.code;
@@ -1644,6 +1462,7 @@ elements.codeForm.addEventListener('submit', async (e) => {
     elements.codeModalMsg.textContent = 'Code created successfully! / تم إنشاء الكود بنجاح';
     elements.codeModalMsg.style.color = 'var(--accent)';
     elements.codeForm.reset();
+    syncCodeDays();
     await loadCodes();
     showToast('Code created successfully / تم إنشاء الكود بنجاح', 'success');
   } catch (err) {
@@ -1659,8 +1478,7 @@ elements.codeForm.addEventListener('submit', async (e) => {
 // Copy code result
 elements.codeCopyBtn.addEventListener('click', async () => {
   const code = elements.codeResultValue.textContent;
-  await navigator.clipboard.writeText(code);
-  showToast('Code copied / تم نسخ الكود', 'success');
+  await copyText(code, 'Code copied / تم نسخ الكود');
 });
 
 // Reset code password
@@ -1681,19 +1499,8 @@ async function resetCodePassword(code) {
 
   try {
     let tempPassword;
-    if (IS_DEMO) {
-      const list = demoCodesAll();
-      const item = list.find(c => c.code === code);
-      if (!item) throw new Error('Code not found');
-      const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      tempPassword = Array.from({ length: 12 }, () => ALPHA[Math.floor(Math.random() * ALPHA.length)]).join('');
-      item.passHash = 'demo';
-      item.plainPassword = tempPassword;
-      localStorage.setItem('dp_demo_codes', JSON.stringify(list));
-    } else {
-      const res = await api('/api/codes/' + encodeURIComponent(code) + '/reset-password', { method: 'PATCH' });
-      tempPassword = res.tempPassword;
-    }
+    const res = await api('/api/codes/' + encodeURIComponent(code) + '/reset-password', { method: 'PATCH' });
+    tempPassword = res.tempPassword;
     elements.pwResultValue.textContent = tempPassword;
     elements.pwModal.classList.remove('hidden');
     showToast('Temporary password generated / تم إنشاء كلمة مرور مؤقتة', 'success');
@@ -1706,8 +1513,7 @@ async function resetCodePassword(code) {
 }
 
 elements.pwCopyBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(elements.pwResultValue.textContent);
-  showToast('Password copied / تم نسخ كلمة المرور', 'success');
+  await copyText(elements.pwResultValue.textContent, 'Password copied / تم نسخ كلمة المرور');
 });
 
 // ============================================================
@@ -1715,67 +1521,27 @@ elements.pwCopyBtn.addEventListener('click', async () => {
 // ============================================================
 
 async function apiListCoupons() {
-  if (IS_DEMO) return localCoupons();
   const r = await api('/api/coupons?limit=200');
   return Array.isArray(r) ? r : (r.data || []);
 }
 
 async function apiDeleteCoupon(code) {
-  if (IS_DEMO) {
-    saveLocalCoupons(localCoupons().filter(c => c.code.toUpperCase() !== code.toUpperCase()));
-    return;
-  }
   await api('/api/coupons/' + encodeURIComponent(code), { method: 'DELETE' });
 }
 
 async function apiCreateCoupon(code, kind, value, description) {
-  if (IS_DEMO) {
-    const list = localCoupons();
-    if (list.some(c => c.code.toUpperCase() === code.toUpperCase())) throw new Error('Coupon code already exists / رمز الكوبون موجود مسبقاً');
-    const rec = { code, kind, value, description, used: false, createdAt: Date.now() };
-    saveLocalCoupons([rec, ...list]);
-    return rec;
-  }
   return api('/api/coupons', { method: 'POST', body: JSON.stringify({ code, kind, value, description }) });
 }
 
 async function apiPeekCoupon(code) {
-  if (IS_DEMO) {
-    const c = localCoupons().find(x => x.code.toUpperCase() === code.toUpperCase());
-    if (!c) throw new Error('Invalid coupon / كوبون غير صحيح');
-    if (c.used) throw new Error('Coupon already used / الكوبون مستخدم بالفعل');
-    return { coupon: c, tier: couponTierOf(c.kind), days: couponDaysOf(c.kind, c.value) };
-  }
   return api('/api/coupons/' + encodeURIComponent(code));
 }
 
 async function apiRedeemCoupon(code, userId) {
-  if (IS_DEMO) {
-    const list = localCoupons();
-    const i = list.findIndex(x => x.code.toUpperCase() === code.toUpperCase());
-    if (i === -1) throw new Error('Invalid coupon / كوبون غير صحيح');
-    if (list[i].used) throw new Error('Coupon already used / الكوبون مستخدم بالفعل');
-    list[i].used = true;
-    list[i].usedAt = Date.now();
-    list[i].usedBy = userId || '';
-    saveLocalCoupons(list);
-    return { ok: true };
-  }
   return api('/api/coupons/redeem', { method: 'POST', body: JSON.stringify({ code, userId: userId || '' }) });
 }
 
 async function apiReleaseCoupon(code, userId) {
-  if (IS_DEMO) {
-    const list = localCoupons();
-    const i = list.findIndex(x => x.code.toUpperCase() === code.toUpperCase());
-    if (i !== -1 && list[i].usedBy === userId) {
-      list[i].used = false;
-      list[i].usedBy = '';
-      list[i].usedAt = null;
-      saveLocalCoupons(list);
-    }
-    return;
-  }
   await api('/api/coupons/release', { method: 'POST', body: JSON.stringify({ code, userId }) });
 }
 
@@ -1921,8 +1687,9 @@ elements.applyCouponBtn.addEventListener('click', async () => {
     const r = await apiPeekCoupon(code);
     pendingCoupon = code;
     if (r.tier) {
+      // Coupon days go on top of the time the customer already has left.
       elements.userSubType.value = r.tier;
-      elements.userDays.value = r.days;
+      elements.userDays.value = r.days + (editBase ? editBase.days : 0);
     }
     elements.couponResult.textContent = 'Coupon applied — save to confirm / تم تطبيق الكوبون — احفظ للتأكيد';
     elements.couponResult.style.color = 'var(--accent)';
@@ -1944,10 +1711,6 @@ elements.applyCouponBtn.addEventListener('click', async () => {
 // ============================================================
 
 // Expose functions for inline onclick handlers
-window._openCreate = openCreateUser;
-window._editUser = editUser;
-window._setDays = (d) => { elements.userDays.value = d; refreshPreview(); };
-window._setCodeDays = (d) => { elements.codeDays.value = d; };
 // The modal markup uses inline onclick="closeXxxModal()" — without these
 // exports every ✕ button threw a ReferenceError and modals never closed.
 window.closeUserModal = closeUserModal;
@@ -2018,42 +1781,39 @@ function v2Donut(parts) {
 // ---------- V2 fetch caches (60s) ----------
 const V2_CACHE = { errors: null, errorsAt: 0, audit: null, auditAt: 0, codes: null, codesAt: 0, stats: null, statsAt: 0 };
 async function v2FetchErrors(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.errors && Date.now() - V2_CACHE.errorsAt < 60000) return V2_CACHE.errors;
   const r = await api('/api/admin/errors?limit=200');
   V2_CACHE.errors = (r && r.data) || []; V2_CACHE.errorsAt = Date.now();
   return V2_CACHE.errors;
 }
 async function v2FetchAudit(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.audit && Date.now() - V2_CACHE.auditAt < 60000) return V2_CACHE.audit;
   const r = await api('/api/admin/audit-log?limit=200');
   V2_CACHE.audit = (r && r.data) || []; V2_CACHE.auditAt = Date.now();
   return V2_CACHE.audit;
 }
 async function v2FetchCodes(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.codes && Date.now() - V2_CACHE.codesAt < 60000) return V2_CACHE.codes;
   V2_CACHE.codes = await fetchAllCodePages(); V2_CACHE.codesAt = Date.now();
   return V2_CACHE.codes;
 }
+// Plans and codes changed: the next view must not show the old ones.
+function dropLicenceCaches() { V2_CACHE.codes = null; V2_CACHE.expiring = null; V2_CACHE.audit = null; }
+// Throws when the server cannot answer, so the views say "failed" and not "empty".
 async function v2FetchStats(force) {
-  if (IS_DEMO) return [];
   if (!force && V2_CACHE.stats && Date.now() - V2_CACHE.statsAt < 60000) return V2_CACHE.stats;
-  const r = await api('/api/admin/backup?scope=stats').catch(() => null);
+  const r = await api('/api/admin/backup?scope=stats');
   V2_CACHE.stats = (r && r.stats) || []; V2_CACHE.statsAt = Date.now();
   return V2_CACHE.stats;
 }
 async function v2FetchGymForCode(code) {
-  if (IS_DEMO || !code) return null;
-  const r = await api('/api/admin/backup?scope=code&code=' + encodeURIComponent(code)).catch(() => null);
-  if (!r) return null;
+  if (!code) return null;
+  const r = await api('/api/admin/backup?scope=code&code=' + encodeURIComponent(code));
   const gyms = Array.isArray(r.gyms) ? r.gyms : (r.gym ? [r.gym] : []);
   return { codeRow: r.code || null, gyms };
 }
 // Expiring accounts (server endpoint; falls back to a local estimate on failure)
 async function v2FetchExpiring(force) {
-  if (IS_DEMO) return null;
   if (!force && V2_CACHE.expiring && Date.now() - V2_CACHE.expiringAt < 60000) return V2_CACHE.expiring;
   const r = await api('/api/admin/expiring?days=14');
   V2_CACHE.expiring = (r && Array.isArray(r.data)) ? r.data : [];
@@ -2064,7 +1824,7 @@ async function v2FetchExpiring(force) {
 function expiringLocalList() {
   const win = 14 * 86400000;
   const now = Date.now();
-  return allUsers
+  return directory
     .filter(u => u.status !== 'suspended' && u.subscription !== 'none' && u.subscription !== 'lifetime' && u.subEnd && u.subEnd > now && u.subEnd <= now + win)
     .map(u => ({ id: u.id, email: u.email, full_name: u.name, plan: u.subscription, subEnd: u.subEnd, remainingDays: Math.max(0, Math.ceil((u.subEnd - now) / 86400000)) }))
     .sort((a, b) => a.remainingDays - b.remainingDays);
@@ -2083,8 +1843,8 @@ async function refreshExpiringSoon() {
     // Honest fallback: keep «—» when we have nothing, label the local estimate otherwise
     const local = expiringLocalList();
     V2_EXPIRING = local;
-    el.textContent = allUsers.length ? String(local.length) : '—';
-    if (note) note.textContent = allUsers.length ? v2t('ov.expiringLocal') : v2t('cm.notAvailable');
+    el.textContent = directory.length ? String(local.length) : '—';
+    if (note) note.textContent = directory.length ? v2t('ov.expiringLocal') : v2t('cm.notAvailable');
   }
 }
 function openExpiringModal() {
@@ -2115,7 +1875,7 @@ function openExpiringModal() {
   `);
   document.getElementById('expClose')?.addEventListener('click', closeDataModal);
   document.querySelectorAll('#dpDataModal [data-copy]').forEach(el => el.addEventListener('click', () => {
-    navigator.clipboard.writeText(el.dataset.copy || '').then(() => showToast('Copied / تم النسخ', 'success')).catch(() => {});
+    copyText(el.dataset.copy || '');
   }));
 }
 
@@ -2197,7 +1957,7 @@ const V2_I18N = {
     'se.tfaOn': 'Enabled', 'se.tfaOff': 'Disabled',
     'se.tfaSetup': 'Enable 2FA…', 'se.tfaEnable': 'Confirm & enable', 'se.tfaDisable': 'Disable 2FA',
     'se.tfaEnableHint': 'In Google Authenticator: “+” → Enter a setup key → paste the secret below (Time-based)',
-    'se.tfaDisableHint': 'Enter a current 6-digit code to disable',
+    'se.tfaDisableHint': 'Enter a current 6-digit code or a recovery code to disable',
     'se.tfaDisabled': '2FA disabled',
     'se.tfaRecoveryTitle': 'Recovery codes (shown once)',
     'se.tfaRecoveryWarn': 'Save them now — they will not be shown again',
@@ -2281,7 +2041,7 @@ const V2_I18N = {
     'se.tfaOn': 'مفعّل', 'se.tfaOff': 'غير مفعّل',
     'se.tfaSetup': 'تفعيل التحقق بخطوتين…', 'se.tfaEnable': 'تأكيد وتفعيل', 'se.tfaDisable': 'تعطيل التحقق بخطوتين',
     'se.tfaEnableHint': 'في Google Authenticator: «+» → إدخال مفتاح إعداد → الصق المفتاح أدناه (Time-based)',
-    'se.tfaDisableHint': 'أدخل رمزاً حالياً من 6 أرقام للتعطيل',
+    'se.tfaDisableHint': 'أدخل رمزاً حالياً من 6 أرقام أو رمز استرداد للتعطيل',
     'se.tfaDisabled': 'تم تعطيل التحقق بخطوتين',
     'se.tfaRecoveryTitle': 'رموز الاسترداد (تظهر مرة واحدة)',
     'se.tfaRecoveryWarn': 'احفظها الآن — لن تُعرض مرة أخرى',
@@ -2346,7 +2106,7 @@ function weeklyBuckets(field) {
     const start = new Date(end.getTime() - 7 * 86400000);
     weeks.push({ start: start.getTime(), end: end.getTime(), label: new Date(start).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' }), value: 0 });
   }
-  for (const u of allUsers) {
+  for (const u of directory) {
     const t = Number(u[field] || 0);
     if (!t) continue;
     const b = weeks.find(w => t >= w.start && t < w.end);
@@ -2356,9 +2116,9 @@ function weeklyBuckets(field) {
 }
 async function refreshOverview() {
   const now = Date.now();
-  const suspended = allUsers.filter(u => u.status === 'suspended').length;
+  const suspended = directory.filter(u => u.status === 'suspended').length;
   const ovS = document.getElementById('ovSuspended'); if (ovS) ovS.textContent = String(suspended);
-  const reg30 = allUsers.filter(u => u.created && u.created > now - 30 * 86400000).length;
+  const reg30 = directory.filter(u => u.created && u.created > now - 30 * 86400000).length;
   const regNote = document.getElementById('ovRegNote');
   if (regNote) regNote.textContent = '+' + reg30 + ' في آخر 30 يوم / in last 30 days';
   const growthEl = document.getElementById('ovGrowthChart');
@@ -2366,11 +2126,11 @@ async function refreshOverview() {
   const obn = document.getElementById('ovBackupsNote');
   if (obn) obn.textContent = 'Last checked / آخر تحقق: ' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
-  const active = allUsers.filter(u => u.status !== 'suspended' && u.subscription !== 'none' && (!u.subEnd || u.subEnd > now)).length;
-  const trial = allUsers.filter(u => (u.subStatus === 'trial' || (u.plan === 'trial' && u.subStatus !== 'expired')) && u.status !== 'suspended').length;
-  const expired = allUsers.filter(u => u.subscription !== 'none' && u.subscription !== 'lifetime' && u.subEnd && u.subEnd <= now).length;
-  const lifetime = allUsers.filter(u => u.subscription === 'lifetime' && u.status !== 'suspended').length;
-  const none = allUsers.filter(u => u.subscription === 'none' && u.status !== 'suspended').length;
+  const active = directory.filter(u => u.status !== 'suspended' && u.subscription !== 'none' && (!u.subEnd || u.subEnd > now)).length;
+  const trial = directory.filter(u => (u.subStatus === 'trial' || (u.plan === 'trial' && u.subStatus !== 'expired')) && u.status !== 'suspended').length;
+  const expired = directory.filter(u => u.subscription !== 'none' && u.subscription !== 'lifetime' && u.subEnd && u.subEnd <= now).length;
+  const lifetime = directory.filter(u => u.subscription === 'lifetime' && u.status !== 'suspended').length;
+  const none = directory.filter(u => u.subscription === 'none' && u.status !== 'suspended').length;
   const donutEl = document.getElementById('ovDonut');
   if (donutEl) donutEl.innerHTML = v2Donut([
     { label: 'Active', value: Math.max(0, active - trial - lifetime), color: 'var(--success)' },
@@ -2401,9 +2161,18 @@ async function refreshOverview() {
   try {
     const audit = await v2FetchAudit();
     const act = document.getElementById('ovActivity');
-    if (act) act.innerHTML = audit.slice(0, 8).map(e => tlItem(ts(e.created_at), `<b>${esc(e.action)}</b> ${e.target_type ? '· ' + esc(e.target_type) + ' ' + esc(shortId(e.target_id)) : ''} <span style="color:var(--text-muted)">— ${esc(e.admin_email || '')}</span>`)).join('');
+    if (act) act.innerHTML = audit.slice(0, 8).map(e => tlItem(ts(e.created_at), `<b>${esc(e.action)}</b> ${e.target_type ? '· ' + esc(e.target_type) + ' ' + esc(shortId(e.target_id)) : ''} <span style="color:var(--text-muted)">— ${esc(e.admin_email || '')}</span>`)).join('')
+      || '<div class="empty-state"><p class="empty-state-text">No admin activity yet / لا عمليات بعد</p></div>';
   } catch { const act = document.getElementById('ovActivity'); if (act) act.innerHTML = '<div class="empty-state"><p class="empty-state-text">Audit log unavailable</p></div>'; }
 }
+
+// Sections drawn from the account list: redraw the open one once it has loaded.
+// Overview used to open on zeros and stay there until the 90s timer.
+function refreshAccountView() {
+  const name = document.querySelector('.v2-view.active')?.id.replace('view-', '');
+  if (['overview', 'sync', 'backups', 'activity'].includes(name)) Promise.resolve(V2_LOADERS[name]?.()).catch(e => console.error(e));
+}
+const accountOfCode = (s) => directory.find(x => (x._gymCodes || []).includes(s.code)) || null;
 
 // ---------- V2: Cloud Sync view ----------
 function syncHealthOf(lastSyncMs) {
@@ -2445,7 +2214,7 @@ async function refreshSyncView() {
     const body = document.getElementById('syTableBody');
     if (body) {
       body.innerHTML = stats.length ? stats.map(s => {
-        const u = allUsers.find(x => String(x.email || '').toLowerCase() === String(s.owner || '').toLowerCase() || (x._gymCodes || []).includes(s.code));
+        const u = accountOfCode(s);
         return `<tr>
           <td>${esc(u ? (u.name || u.email || '—') : (s.owner || '—'))}${u ? `<span class="subline">${esc(u.email || '')}</span>` : ''}</td>
           <td class="mono">${esc(s.code || '—')}</td>
@@ -2470,18 +2239,10 @@ async function refreshBackupsView() {
     const r = await fetch(API_BASE.replace('/gymos-api', '/gymos-drive-backup') + '/health', { method: 'GET' });
     if (r.ok) { if (drive) { drive.textContent = 'UP'; drive.style.color = 'var(--success)'; } }
     else { if (drive) { drive.textContent = 'DOWN (' + r.status + ')'; drive.style.color = 'var(--danger)'; } }
-    // Drive setup card: connected-accounts count only if the health payload exposes it
-    const accEl = document.getElementById('bkDriveAccounts');
-    if (accEl) {
-      const h = r.ok ? await r.json().catch(() => null) : null;
-      const n = h ? (h.connected ?? h.accounts ?? h.linked ?? h.drives) : undefined;
-      accEl.textContent = (typeof n === 'number') ? String(n) : v2t('cm.notAvailable');
-    }
   } catch {
     if (drive) { drive.textContent = 'UNREACHABLE'; drive.style.color = 'var(--danger)'; }
-    const accEl = document.getElementById('bkDriveAccounts');
-    if (accEl) accEl.textContent = v2t('cm.notAvailable');
   }
+  const accEl = document.getElementById('bkDriveAccounts');
   if (driveNote) driveNote.textContent = 'Last checked / آخر تحقق: ' + checkedAt;
   // v1.4.9 (QA A8): Drive backup visibility — per-account last-backup states.
   // A pulled token shows as never_backed_up/stale instead of failing silently.
@@ -2490,6 +2251,7 @@ async function refreshBackupsView() {
     const body2 = document.getElementById('bkDriveStatusBody');
     if (body2) {
       const rows = Array.isArray(ds?.rows) ? ds.rows : [];
+      if (accEl) accEl.textContent = String(rows.length);
       const stateBadge = (s) => {
         if (s === 'never_backed_up') return '<span class="badge" style="color:#ffcc33;">● ' + esc(v2t('bk.dsNever')) + '</span>';
         if (s === 'stale') return '<span class="badge" style="color:#ff9800;">⚠ ' + esc(v2t('bk.dsStale')) + '</span>';
@@ -2499,19 +2261,23 @@ async function refreshBackupsView() {
       body2.innerHTML = rows.length ? rows.map(x => '<tr>'
         + '<td class="mono text-xs">' + esc(x.code) + '</td>'
         + '<td>' + stateBadge(x.state) + (x.tokenExpired ? ' <span class="badge" style="color:#ff3366;">' + esc(v2t('bk.dsExpired')) + '</span>' : '') + '</td>'
-        + '<td>' + (x.lastBackupAt ? esc(fmtDay(Date.parse(x.lastBackupAt))) + ' <span class="subline">' + esc(fmtAgo(Date.parse(x.lastBackupAt))) + '</span>' : '—') + '</td>'
+        + '<td>' + (x.lastBackupAt ? esc(fmtDay(Date.parse(x.lastBackupAt))) + ' <span class="subline">' + fmtAgo(Date.parse(x.lastBackupAt)) + '</span>' : '—') + '</td>'
         + '<td>' + (x.expiresAt ? esc(fmtDay(Date.parse(x.expiresAt))) : '—') + '</td>'
         + '</tr>').join('')
         : '<tr><td colspan="4"><div class="empty-state"><span class="icon">☁️</span><p class="empty-state-text">' + esc(v2t('bk.dsNone')) + '</p></div></td></tr>';
     }
-  } catch { /* drive-status endpoint unavailable — keep the table as-is */ }
+  } catch {
+    if (accEl) accEl.textContent = v2t('cm.notAvailable');
+    const body2 = document.getElementById('bkDriveStatusBody');
+    if (body2) body2.innerHTML = '<tr><td colspan="4"><div class="empty-state"><p class="empty-state-text">Failed to load / تعذر التحميل</p></div></td></tr>';
+  }
   const body = document.getElementById('bkTableBody');
   if (!body) return;
   try {
     const stats = await v2FetchStats();
     if (!stats.length) { body.innerHTML = '<tr><td colspan="5"><div class="empty-state"><span class="icon">☁️</span><p class="empty-state-text">No accounts with cloud data yet</p></div></td></tr>'; return; }
     body.innerHTML = stats.map(s => {
-      const u = allUsers.find(x => String(x.email || '').toLowerCase() === String(s.owner || '').toLowerCase() || (x._gymCodes || []).includes(s.code));
+      const u = accountOfCode(s);
       const uid = u ? u.id : '';
       const actions = uid ? `
         <div class="flex gap-1 flex-wrap justify-end">
@@ -2534,7 +2300,7 @@ async function refreshBackupsView() {
 
 // ---------- V2: Sessions & Activity view ----------
 async function refreshActivityView() {
-  const seen = allUsers.filter(u => u.lastSignIn);
+  const seen = directory.filter(u => u.lastSignIn);
   const latest = seen.reduce((m, u) => Math.max(m, u.lastSignIn), 0);
   const ll = document.getElementById('acLastLogin');
   if (ll) ll.innerHTML = latest ? fmtSync(latest) + ' <span class="subline">' + fmtAgo(latest) + '</span>' : '—';
@@ -2638,6 +2404,7 @@ async function tfaConfirmEnable() {
     const sec = document.getElementById('tfaSecret'); if (sec) sec.textContent = '';
     const box = document.getElementById('tfaEnableBox'); if (box) box.classList.add('hidden');
     const codeIn = document.getElementById('tfaEnableCode'); if (codeIn) codeIn.value = '';
+    if (msg) msg.textContent = '';
     tfaShowRecovery((r && r.recoveryCodes) || []);
     await tfaRefreshStatus();
   } catch (e) {
@@ -2659,14 +2426,15 @@ function tfaShowRecovery(codes) {
     </div>`);
   document.getElementById('tfaRecClose')?.addEventListener('click', closeDataModal);
   document.getElementById('tfaRecCopy')?.addEventListener('click', () => {
-    navigator.clipboard.writeText(codes.join('\n')).then(() => showToast('Copied / تم النسخ', 'success')).catch(() => {});
+    copyText(codes.join('\n'));
   });
 }
 async function tfaConfirmDisable() {
   const btn = document.getElementById('tfaDisableBtn');
-  const code = (document.getElementById('tfaDisableCode')?.value || '').trim();
+  const code = (document.getElementById('tfaDisableCode')?.value || '').trim().toUpperCase();
   if (!btn || btn.disabled) return;
-  if (!/^\d{6}$/.test(code)) { showToast('6 digits required / يلزم 6 أرقام', 'error'); return; }
+  // A recovery code works too: it is what remains when the phone is lost.
+  if (!/^(\d{6}|[A-Za-z0-9]{10})$/.test(code)) { showToast('Enter the 6-digit code or a recovery code / أدخل رمز 6 أرقام أو رمز استرداد', 'error'); return; }
   const ok = await showConfirm({
     title: v2t('se.tfaDisable'), message: v2t('se.tfaDisableHint'),
     icon: '🛡️', iconColor: '#fb5b74', okText: v2t('se.tfaDisable'), okClass: 'btn-danger',
@@ -2692,7 +2460,7 @@ async function refreshAuditView(force) {
     if (errBody) {
       errBody.innerHTML = errs.length ? errs.map(e => `<tr>
         <td class="text-xs whitespace-nowrap">${fmtDay(ts(e.created_at))} <span class="subline">${fmtAgo(ts(e.created_at))}</span></td>
-        <td class="mono text-xs">${esc((e.method || '') + ' ' + (e.endpoint || '')).slice(0, 42)}</td>
+        <td class="mono text-xs">${esc(((e.method || '') + ' ' + (e.endpoint || '')).slice(0, 42))}</td>
         <td class="mono text-xs" style="color:var(--danger);">${esc(e.error_code || '—')}</td>
         <td class="text-xs" style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escAttr(String(e.error_message || ''))}">${esc(String(e.error_message || '—').slice(0, 70))}</td>
         <td class="mono text-xs">${esc(shortId(e.user_code || e.user_id || e.gym_code))}</td>
@@ -2760,12 +2528,14 @@ function dispatchRowAction(action, id, email) {
 function drKv(rows) {
   return rows.map(r => `<dt>${esc(r[0])}</dt><dd>${r[1]}</dd>`).join('');
 }
+// error_log keeps only the first 8 characters of the account id.
+const loggedFor = (e, u) => !!e.user_id && String(u.id).startsWith(e.user_id);
 function userCodesOf(u, codes) {
   const email = String(u.email || '').toLowerCase();
   return (codes || []).filter(c => String(c.owner || '').toLowerCase() === email || String(c.owner || '') === 'user:' + u.id);
 }
 async function openAccount(id) {
-  const u = allUsers.find(x => x.id === id);
+  const u = findAccount(id);
   if (!u) { showToast('Account not on this page — refresh first', 'error'); return; }
   drCurrent = u;
   const ov = document.getElementById('drawerOverlay');
@@ -2816,9 +2586,24 @@ function drRenderOverview(u) {
     ['App version', '<span class="na-pill">NOT TRACKED</span>'],
   ]);
   kv.querySelectorAll('[data-copy]').forEach(el => el.addEventListener('click', () => {
-    navigator.clipboard.writeText(el.dataset.copy || '').then(() => showToast('Copied / تم النسخ', 'success')).catch(() => {});
+    copyText(el.dataset.copy || '');
   }));
 }
+// Reloads the accounts, then redraws the open drawer (header and licence tab).
+async function drReload(id) {
+  dropLicenceCaches();
+  await loadUsers();
+  const fresh = findAccount(id);
+  if (!fresh || drGone(fresh)) return;
+  drCurrent = fresh;
+  const st = document.getElementById('drStatusBadge'); if (st) st.innerHTML = tierBadge(fresh);
+  await drRenderLicense(fresh);
+}
+// True when another account was opened (or the drawer closed) while a tab was
+// loading: its late reply must not draw one customer's controls on another.
+const drGone = (u) => drCurrent?.id !== u.id;
+const describeStatus = (s) => `${TIER_LABEL[s.plan] || s.plan} · ${s.accountStatus === 'suspended' ? 'suspended / موقوف' : s.unlimited ? '∞' : (s.remainingDays ?? 0) + ' days / يوم'}`;
+
 async function drRenderLicense(u) {
   const panel = document.getElementById('drt-license');
   if (!panel || !u) return;
@@ -2826,10 +2611,11 @@ async function drRenderLicense(u) {
   const isSelf = !!_adminEmail && String(_adminEmail).toLowerCase() === String(u.email || '').toLowerCase();
   panel.innerHTML = '<div class="empty-state"><span class="icon">⏳</span></div>';
   const codes = await v2FetchCodes().catch(() => null);
+  if (drGone(u)) return;
   if (codes === null) { panel.innerHTML = '<div class="empty-state"><span class="icon">⚠️</span><p class="empty-state-text">تعذر التحميل / Failed to load</p></div>'; return; }
   const mine = userCodesOf(u, codes);
   const rows = mine.length ? mine.map(c => {
-    const exp = (Number(c.days) > 0 && c.used_at) ? Date.parse(c.used_at) + Number(c.days) * 86400000 : null;
+    const exp = c.used && c.expiresAt ? c.expiresAt : null;
     return `<div class="result-box" style="margin-bottom:0.6rem; flex-wrap:wrap;">
       <span class="result-code" style="font-size:1.05rem;">${esc(c.code)}</span>
       <span class="badge ${c.revoked ? 'badge-danger' : 'badge-success'}">${c.revoked ? 'revoked' : 'active'}</span>
@@ -2840,7 +2626,7 @@ async function drRenderLicense(u) {
   panel.innerHTML = `
     <dl class="kv" style="margin-bottom:1rem;">
       ${drKv([
-        ['Activation date', u.subStart ? esc(fmtDay(u.subStart)) : (mine[0] && mine[0].used_at ? esc(fmtDay(Date.parse(mine[0].used_at))) : '—')],
+        ['Activation date', u.subStart ? esc(fmtDay(u.subStart)) : (mine[0] && mine[0].usedAt ? esc(fmtDay(mine[0].usedAt)) : '—')],
         ['Expiration', u.subEnd ? esc(fmtDay(u.subEnd)) : '—'],
         ['Trial status', u.subStatus === 'trial' ? 'trial plan' : '—'],
       ])}
@@ -2864,7 +2650,7 @@ async function drRenderLicense(u) {
       <span class="text-xs" style="color:var(--text-muted);">days / يوم</span>
       <button class="btn btn-primary btn-sm" data-dr-extend="1">＋ Extend / تمديد</button>
     </div>
-    <p class="text-xs" style="color:var(--text-muted); margin-top:0.6rem;">Days add on top of remaining time (10 left + 360 → 370) / الأيام تنضاف فوق المتبقي</p>`}
+    <p class="text-xs" style="color:var(--text-muted); margin-top:0.6rem;">Days add on top of the remaining time${u.remainingDays > 0 ? ` (${Number(u.remainingDays)} left)` : ''} / الأيام تنضاف فوق المتبقي</p>`}
     <div class="chart-title" style="margin:1rem 0 0.5rem;">License actions / إجراءات الترخيص</div>
     <div class="flex gap-2 flex-wrap" style="margin-bottom:0.6rem;">
       <button class="btn btn-secondary btn-sm" data-dr-plan="trial">Trial / تجربة</button>
@@ -2911,18 +2697,10 @@ async function drRenderLicense(u) {
     if (previewEl) previewEl.textContent = '…';
     try {
       const r = await api('/api/admin/users/' + encodeURIComponent(u.id) + '/actions', { method: 'POST', body: JSON.stringify({ op, ...(payload || {}) }) });
-      const before = r && r.before; const after = r && r.after;
-      let txt = '';
-      if (before && after) {
-        txt = `before: ${JSON.stringify(before)} → after: ${JSON.stringify(after)}`;
-      } else if (r && r.ok) {
-        txt = 'OK';
-      }
-      if (previewEl) previewEl.textContent = txt || 'Done / تم';
       showToast('Action completed / تم الإجراء', 'success');
-      await loadUsers();
-      const fresh = allUsers.find(x => x.id === u.id);
-      if (fresh) { drCurrent = fresh; drRenderLicense(fresh); }
+      await drReload(u.id);
+      const done = document.getElementById('drLicPreview');
+      if (done && !drGone(u) && r?.before && r?.after) done.textContent = `${describeStatus(r.before)} → ${describeStatus(r.after)}`;
     } catch (e) {
       if (previewEl) previewEl.textContent = 'Failed: ' + (e.message || '');
       showToast('Action failed: ' + (e.message || 'error'), 'error');
@@ -2943,7 +2721,7 @@ async function drRenderLicense(u) {
   if (deductBtn) deductBtn.addEventListener('click', () => {
     const inp = panel.querySelector('#drDeductDays');
     const n = parseInt(inp && inp.value, 10) || 0;
-    if (n < 1) { showToast('Enter 1-3650 days', 'error'); return; }
+    if (n < 1 || n > 3650) { showToast('Enter 1-3650 days / أدخل من 1 إلى 3650 يوم', 'error'); return; }
     drRunAction('adjust_days', { days: -n }, `Deduct ${n} days? / خصم ${n} يوم؟`);
   });
 
@@ -2951,7 +2729,7 @@ async function drRenderLicense(u) {
   if (setRemBtn) setRemBtn.addEventListener('click', () => {
     const inp = panel.querySelector('#drSetRemain');
     const n = parseInt(inp && inp.value, 10);
-    if (isNaN(n) || n < 0) { showToast('Enter 0-3650 days', 'error'); return; }
+    if (isNaN(n) || n < 0 || n > 3650) { showToast('Enter 0-3650 days / أدخل من 0 إلى 3650 يوم', 'error'); return; }
     drRunAction('set_remaining', { days: n }, `Set remaining days to ${n}? / تعيين المتبقي إلى ${n} يوم؟`);
   });
 
@@ -2960,7 +2738,8 @@ async function drRenderLicense(u) {
     const inp = panel.querySelector('#drSetEnd');
     const v = inp && inp.value;
     if (!v) { showToast('Pick a date', 'error'); return; }
-    drRunAction('set_end', { end: v }, `Set end date to ${v}? / تعيين تاريخ الانتهاء إلى ${v}؟`);
+    // The last day counts in full, on the admin's clock.
+    drRunAction('set_end', { end: new Date(v + 'T23:59:59').toISOString() }, `Set end date to ${v}? / تعيين تاريخ الانتهاء إلى ${v}؟`);
   });
 
   const gymBtn = panel.querySelector('[data-dr-gymname]');
@@ -2975,9 +2754,7 @@ async function drRenderLicense(u) {
       // through to the suspend fallback and un-suspend the account).
       await api('/api/users/' + encodeURIComponent(u.id), { method: 'PATCH', body: JSON.stringify({ gym_name: name }) });
       showToast('Gym name updated / تم تحديث اسم النادي', 'success');
-      await loadUsers();
-      const fresh = allUsers.find(x => x.id === u.id);
-      if (fresh) { drCurrent = fresh; drRenderLicense(fresh); }
+      await drReload(u.id);
     } catch (e) {
       showToast('Update failed: ' + (e.message || 'error'), 'error');
     } finally {
@@ -3010,7 +2787,7 @@ async function drRenderLicense(u) {
     const ok = await showConfirm({ title: 'Revoke code', message: 'Revoking ' + code + ' blocks its cloud access immediately. Customer data is never deleted.', icon: '🚫', iconColor: '#fb5b74', okText: 'Revoke', okClass: 'btn-danger' });
     if (!ok) return;
     b.disabled = true;
-    try { await api('/api/codes/' + encodeURIComponent(code) + '/revoke', { method: 'PATCH', body: JSON.stringify({ revoked: true }) }); showToast('Code revoked', 'success'); V2_CACHE.codes = null; drRenderLicense(u); }
+    try { await api('/api/codes/' + encodeURIComponent(code) + '/revoke', { method: 'PATCH', body: JSON.stringify({ revoked: true }) }); showToast('Code revoked', 'success'); dropLicenceCaches(); drRenderLicense(u); }
     catch (e) { showToast('Revoke failed: ' + e.message, 'error'); }
     finally { b.disabled = false; }
   }));
@@ -3032,9 +2809,7 @@ async function drRenderLicense(u) {
       // licence code row AND the metadata mirror — the code row is the truth.
       await api('/api/admin/users/' + encodeURIComponent(u.id) + '/actions', { method: 'POST', body: JSON.stringify({ op: 'adjust_days', days: add }) });
       showToast('Subscription extended / تم تمديد الاشتراك', 'success');
-      await loadUsers();
-      const fresh = allUsers.find(x => x.id === u.id);
-      if (fresh) drRenderLicense(fresh); else drRenderLicense(u);
+      await drReload(u.id);
     } catch (e) {
       showToast('Extend failed: ' + (e.message || 'error'), 'error');
       extendBtn.disabled = false;
@@ -3055,21 +2830,24 @@ async function drRenderLicense(u) {
     const ok = await showConfirm({ title: 'Link code to account', message: code + ' will be owned by ' + owner, icon: '🔗', iconColor: '#38bdf8', okText: 'Link', okClass: 'btn-primary' });
     if (!ok) return;
     assignBtn.disabled = true;
-    try { await api('/api/codes/' + encodeURIComponent(code) + '/owner', { method: 'PATCH', body: JSON.stringify({ owner }) }); showToast('Code linked (audited)', 'success'); V2_CACHE.codes = null; drRenderLicense(u); }
+    try { await api('/api/codes/' + encodeURIComponent(code) + '/owner', { method: 'PATCH', body: JSON.stringify({ owner }) }); showToast('Code linked (audited)', 'success'); dropLicenceCaches(); drRenderLicense(u); }
     catch (e) { showToast('Link failed: ' + e.message, 'error'); }
     finally { assignBtn.disabled = false; }
   });
 }
+const DR_CODE_FAILED = (code) => `<p class="text-sm" style="color:var(--danger);">Code ${esc(code)}: could not load the cloud data / تعذر تحميل بيانات السحابة</p>`;
 async function drRenderSync(u) {
   const panel = document.getElementById('drt-sync');
   if (!panel || !u) return;
   panel.innerHTML = '<div class="empty-state"><span class="icon">⏳</span></div>';
   const codes = await v2FetchCodes().catch(() => null);
+  if (drGone(u)) return;
   if (codes === null) { panel.innerHTML = '<div class="empty-state"><span class="icon">⚠️</span><p class="empty-state-text">تعذر التحميل / Failed to load</p></div>'; return; }
   const mine = userCodesOf(u, codes);
   let html = '';
   for (const c of mine) {
-    const g = await v2FetchGymForCode(c.code);
+    const g = await v2FetchGymForCode(c.code).catch(() => null);
+    if (!g) { html += DR_CODE_FAILED(c.code); continue; }
     const rows = (g && g.gyms || []).map(x => `<tr>
       <td class="mono text-xs">${esc(x.device_id || '(shared)')}</td>
       <td>${x.saved_at ? esc(fmtDay(Date.parse(x.saved_at))) + ' <span class="subline">' + fmtAgo(Date.parse(x.saved_at)) + '</span>' : '—'}</td>
@@ -3080,11 +2858,12 @@ async function drRenderSync(u) {
   }
   let errHtml = '';
   try {
-    const errs = (await v2FetchErrors()).filter(e => (e.user_code && mine.some(c => c.code === e.user_code)) || (e.user_id && e.user_id === u.id));
+    const errs = (await v2FetchErrors()).filter(e => (e.user_code && mine.some(c => c.code === e.user_code)) || loggedFor(e, u));
     errHtml = `<div class="chart-title" style="margin:0.6rem 0 0.4rem;">Recorded errors for this account</div>` + (errs.length
       ? '<div class="timeline">' + errs.slice(0, 6).map(e => tlItem(ts(e.created_at), `<b>${esc(e.error_code || 'ERR')}</b> ${esc(String(e.error_message || '').slice(0, 80))}`, 'red')).join('') + '</div>'
       : '<p class="text-xs" style="color:var(--text-muted);">None recorded / لا أخطاء مسجلة</p>');
   } catch { errHtml = ''; }
+  if (drGone(u)) return;
   panel.innerHTML = (html || '<div class="empty-state"><span class="icon">☁️</span><p class="empty-state-text">This account has no linked code, so it cannot use cloud sync yet</p></div>') + errHtml +
     `<p class="text-xs" style="color:var(--text-muted); margin-top:0.8rem;">The client retries failed syncs automatically every 20s while the app is open; no server-side retry endpoint exists.</p>`;
 }
@@ -3093,16 +2872,18 @@ async function drRenderData(u) {
   if (!panel || !u) return;
   panel.innerHTML = '<div class="empty-state"><span class="icon">⏳</span></div>';
   const codes = await v2FetchCodes().catch(() => null);
+  if (drGone(u)) return;
   if (codes === null) { panel.innerHTML = '<div class="empty-state"><span class="icon">⚠️</span><p class="empty-state-text">تعذر التحميل / Failed to load</p></div>'; return; }
   const mine = userCodesOf(u, codes);
   if (!mine.length) { panel.innerHTML = '<div class="empty-state"><span class="icon">🗂️</span><p class="empty-state-text">No code linked — no cloud data exists for this account</p></div>'; return; }
   let html = '';
   for (const c of mine) {
-    const g = await v2FetchGymForCode(c.code);
+    const g = await v2FetchGymForCode(c.code).catch(() => null);
+    if (!g) { html += DR_CODE_FAILED(c.code); continue; }
     const data = (g && g.gyms || []).reduce((acc, x) => ({ ...(acc || {}), ...(x.data || {}) }), {}) || {};
     const members = Array.isArray(data.members) ? data.members : [];
     const ledger = Array.isArray(data.ledger) ? data.ledger : [];
-    const revenue = ledger.reduce((s, e) => s + (Number(e && (e.amount != null ? e.amount : (e.total != null ? e.total : 0))) || 0), 0);
+    const revenue = ledger.reduce((s, e) => s + (e?.type === 'revenue' ? Number(e.amount) || 0 : 0), 0);
     const counts = ['members', 'memberships', 'devices', 'trainers', 'ledger', 'checkins', 'notifications'].map(k =>
       `<span class="badge ${Array.isArray(data[k]) ? 'badge-info' : 'badge-neutral'}">${esc(k)}: ${Array.isArray(data[k]) ? data[k].length : '—'}</span>`).join(' ');
     const preview = members.slice(0, 5).map(m => `<li style="font-size:0.78rem; margin-bottom:2px;">${esc(String(m.name || '—').slice(0, 40))} <span class="subline" style="display:inline;">${m.expiresAt ? 'ends ' + esc(fmtDay(ts(m.expiresAt))) : ''}</span></li>`).join('');
@@ -3120,6 +2901,7 @@ async function drRenderData(u) {
         <button class="btn btn-secondary btn-sm" data-sync-toggle="${esc(c.code)}" data-sync-next="${c.sync_enabled !== false ? '0' : '1'}">${c.sync_enabled !== false ? esc(v2t('dr.syncOff')) : esc(v2t('dr.syncOn'))}</button>
       </div>`;
   }
+  if (drGone(u)) return;
   panel.innerHTML = html;
 }
 async function drRenderBackup(u) {
@@ -3127,6 +2909,8 @@ async function drRenderBackup(u) {
   if (!panel || !u) return;
   panel.innerHTML = '<div class="empty-state"><span class="icon">⏳</span><p class="empty-state-text">Loading… / جارٍ التحميل</p></div>';
   const codes = (await v2FetchCodes().catch(() => null));
+  if (drGone(u)) return;
+  if (codes === null) { panel.innerHTML = '<div class="empty-state"><span class="icon">⚠️</span><p class="empty-state-text">تعذر التحميل / Failed to load</p></div>'; return; }
   const mine = userCodesOf(u, codes);
   panel.innerHTML = `
     <dl class="kv" style="margin-bottom:1rem;">
@@ -3154,9 +2938,10 @@ async function drRenderSecurity(u) {
   if (!panel || !u) return;
   let errHtml = '';
   try {
-    const errs = (await v2FetchErrors()).filter(e => e.user_id && e.user_id === u.id);
+    const errs = (await v2FetchErrors()).filter(e => loggedFor(e, u));
     errHtml = errs.length ? '<div class="chart-title" style="margin:0.8rem 0 0.4rem;">Recorded failures</div><div class="timeline">' + errs.slice(0, 5).map(e => tlItem(ts(e.created_at), `<b>${esc(e.error_code || 'ERR')}</b> ${esc(String(e.error_message || '').slice(0, 70))}`, 'red')).join('') + '</div>' : '';
   } catch { errHtml = ''; }
+  if (drGone(u)) return;
   panel.innerHTML = `
     <dl class="kv" style="margin-bottom:1rem;">
       ${drKv([
@@ -3201,6 +2986,7 @@ async function drRenderTimeline(u) {
       }
     }
   } catch { /* timeline shows recorded items only */ }
+  if (drGone(u)) return;
   items.sort((a, b) => (b.t || 0) - (a.t || 0));
   panel.innerHTML = items.length
     ? '<div class="timeline">' + items.slice(0, 30).map(i => tlItem(i.t, i.html, i.tone)).join('') + '</div>'
@@ -3243,6 +3029,7 @@ function renderMessages() {
   const body = document.getElementById('msBody');
   if (!body) return;
   const all = V2_MESSAGES || [];
+  document.getElementById('msCount').textContent = String(all.length);
   const q = (msSearchQ || '').trim().toLowerCase();
   const rows = all.filter(m => {
     if (msFilter === 'open' && m.resolved) return false;
@@ -3281,7 +3068,7 @@ function openMessageModal(id) {
     + '</div>');
   document.getElementById('msModalClose')?.addEventListener('click', closeDataModal);
   document.querySelectorAll('#dpDataModal [data-copy]').forEach(el => el.addEventListener('click', () => {
-    navigator.clipboard.writeText(el.dataset.copy || '').then(() => showToast(v2t('ms.copyEmail'), 'success')).catch(() => {});
+    copyText(el.dataset.copy || '');
   }));
 }
 
@@ -3416,7 +3203,7 @@ function v2Init() {
   if (redirEl) redirEl.textContent = API_BASE.replace('/gymos-api', '/gymos-drive-backup') + '/drive-callback';
   const bkCopy = document.getElementById('bkDriveCopyBtn');
   if (bkCopy) bkCopy.addEventListener('click', () => {
-    navigator.clipboard.writeText(redirEl ? redirEl.textContent : '').then(() => showToast(v2t('bk.redirectCopied'), 'success')).catch(() => {});
+    copyText(redirEl ? redirEl.textContent : '', v2t('bk.redirectCopied'));
   });
 
   // v1.4.9: cloud-sync toggle (drawer Data tab) with the orphan warning (QA A4)
@@ -3441,7 +3228,7 @@ function v2Init() {
       // key here would silently DISABLE sync (!!undefined → false).
       await api('/api/codes/' + encodeURIComponent(code) + '/sync', { method: 'PATCH', body: JSON.stringify({ sync_enabled: turningOn }) });
       showToast(turningOn ? 'Cloud sync ON / المزامنة مفعّلة' : 'Cloud sync OFF / المزامنة موقوفة', 'success');
-      V2_CACHE.codes = null;
+      dropLicenceCaches();
       if (typeof drCurrent !== 'undefined' && drCurrent) drRenderData(drCurrent);
     } catch (err) {
       showToast('Failed / فشل — ' + (err.message || ''), 'error');
@@ -3456,7 +3243,7 @@ function v2Init() {
   document.getElementById('tfaSecretCopyBtn')?.addEventListener('click', () => {
     const s = document.getElementById('tfaSecret')?.textContent || '';
     if (!s) return;
-    navigator.clipboard.writeText(s).then(() => showToast('Copied / تم النسخ', 'success')).catch(() => {});
+    copyText(s);
   });
 
   // Boot view from hash, then periodic overview refresh
