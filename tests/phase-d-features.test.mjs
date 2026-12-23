@@ -125,18 +125,18 @@ test("build-apk.yml: release APK runs only on version tags, builds Release APK, 
   assert.doesNotMatch(ciYml, /assembleRelease/);
 });
 
-test("version consistency: package.json, config.js, build.gradle and sw.js all show 1.5.0", () => {
+test("version consistency: package.json, config.js, build.gradle and sw.js all show 1.6.0", () => {
   const pkg = read("package.json");
   const config = read("js/config.js");
   const gradle = read("android/app/build.gradle");
   const sw = read("sw.js");
-  assert.match(pkg, /"version": "1.5.0"/);
-  assert.match(config, /appVersion: "1.5.0"/);
-  assert.match(gradle, /versionName "1.5.0"/);
-  assert.match(gradle, /versionCode 31/);
+  assert.match(pkg, /"version": "1.6.0"/);
+  assert.match(config, /appVersion: "1.6.0"/);
+  assert.match(gradle, /versionName "1.6.0"/);
+  assert.match(gradle, /versionCode 32/);
   // Cache name must move with the release or the service worker keeps serving
   // the previous (possibly broken) js/app.js forever.
-  assert.match(sw, /dp-cache-v40/);
+  assert.match(sw, /dp-cache-v41/);
 });
 
 test("index.html: APK download button uses correct GitHub releases download URL", () => {

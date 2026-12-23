@@ -21,7 +21,7 @@ export const appConfig = {
   brandAr: "النبض الرقمي",
 
   // إصدار التطبيق — لازم يطابق versionName بالـ APK ويتحدث مع كل إصدار جديد
-  appVersion: "1.5.0",
+  appVersion: "1.6.0",
 
   // للدعم والتواصل (يظهر في شاشة التفعيل)
   supportPhone: "+972 568 802 803",
