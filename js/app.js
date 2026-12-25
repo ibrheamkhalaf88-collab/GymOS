@@ -339,241 +339,13 @@ import { supabase } from "./supabase-client.js";
   // Redirecting would create a loop with login.js's checkExistingSession().
 })();
 
-// ---------- App Initialization Flow ----------
-// Non-blocking: render UI immediately, then hydrate auth state in background.
-async function initApp() {
-  // Show UI immediately - don't block on auth
-  installAccess();
-  
-  // Background auth hydration with timeout protection
-  await hydrateAuth();
-  
-  // Admin-only button: visible only to the admin email (not in settings).
-  try {
-    const adminEmail = (appConfig?.adminEmail || '').toLowerCase();
-    let userEmail = '';
-    // Check Supabase session
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user?.email) userEmail = session.user.email.toLowerCase();
-    }
-    // Check dp_current_user (email or code-based)
-    if (!userEmail) {
-      try {
-        const u = JSON.parse(localStorage.getItem('dp_current_user') || 'null');
-        if (u?.email) userEmail = String(u.email).toLowerCase();
-      } catch {}
-    }
-    // Check license owner
-    if (!userEmail) {
-      try {
-        const lic = JSON.parse(localStorage.getItem('dp_license') || 'null');
-        if (lic?.owner && lic.owner.includes('@')) userEmail = String(lic.owner).toLowerCase();
-      } catch {}
-    }
-    const isAdmin = adminEmail && userEmail && userEmail === adminEmail;
-    const adminBtn = document.getElementById('adminPanelBtn');
-    if (adminBtn) {
-      if (isAdmin) {
-        adminBtn.classList.remove('hidden');
-        adminBtn.addEventListener('click', () => { window.location.href = 'admin.html'; });
-      } else {
-        adminBtn.classList.add('hidden');
-      }
-    }
-  } catch (e) {
-    console.warn('[initApp] admin check failed:', e?.message);
-  }
-  
-  // Hide loading overlay after initialization
-  const loadingOverlay = document.getElementById('loadingOverlay');
-  if (loadingOverlay) {
-    loadingOverlay.remove();
-  }
-}
-
-async function hydrateAuth() {
-  const TIMEOUT_MS = 8000;
-  const TIMEOUT_ERROR = new Error('Auth hydration timed out');
-  
-  let hasSupabaseSession = false;
-  let hasDemoSession = !!localStorage.getItem('dp_current_user');
-  
-  if (supabase) {
-    try {
-      const sessionPromise = supabase.auth.getSession();
-      const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('Auth session check timed out')), TIMEOUT_MS)
-      );
-      
-      const { data: { session } } = await Promise.race([sessionPromise, timeoutPromise]);
-      hasSupabaseSession = !!session?.user;
-    } catch (e) {
-      console.warn('[hydrateAuth] Supabase session check failed:', e?.message || e);
-      // Don't block on auth failure - demo mode may still work
-    }
-  }
-  
-  // If user has demo session but no Supabase session, check once more (OAuth callback race)
-  if (!hasSupabaseSession && hasDemoSession && supabase) {
-    try {
-      await new Promise(r => setTimeout(r, 200));
-      const { data: { session: retrySession } } = await Promise.race([
-        supabase.auth.getSession(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Retry session timed out')), TIMEOUT_MS))
-      ]);
-      hasSupabaseSession = !!retrySession?.user;
-    } catch (e) {
-      console.warn('[hydrateAuth] Retry session check failed:', e?.message || e);
-    }
-  }
-  
-  // No session at all — redirect to login
-  if (!hasSupabaseSession && !hasDemoSession) {
-    window.location.replace('login.html');
-    return;
-  }
-  
-  // Session exists — refresh access gate
-  installAccess();
-  
-  // Prompt for gym name if missing (for Google OAuth users or any user without one)
-  if (supabase && hasSupabaseSession) {
-    try {
-      const { data: { user } } = await Promise.race([
-        supabase.auth.getUser(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('getUser timed out')), TIMEOUT_MS))
-      ]);
-      if (user) {
-        const hasGymName = localStorage.getItem('dp_gym_name')?.trim();
-        const isGoogle = user.app_metadata?.provider === 'google' || user.user_metadata?.provider === 'google';
-        if (!hasGymName && (isGoogle || !user.user_metadata?.gym_name_prompted)) {
-          await promptGymName(user);
-        }
-      }
-    } catch (e) {
-      console.warn('[gym-name] prompt check failed:', e?.message || e);
-    }
-  }
-}
-
-// Prompt user to enter their gym name
-async function promptGymName(user) {
-  return new Promise((resolve) => {
-    const modal = document.createElement('div');
-    modal.style.cssText = `
-      position:fixed; inset:0; z-index:100000;
-      display:flex; align-items:center; justify-content:center; padding:20px;
-      background:rgba(0,0,0,.85); backdrop-filter:blur(8px);
-      font-family:Inter,Tajawal,system-ui,sans-serif; color:#fff;
-    `;
-    modal.innerHTML = `
-      <div style="width:100%; max-width:440px; background:#000; border:1px solid #444933; border-radius:16px; padding:28px 24px; box-shadow:0 24px 60px rgba(0,0,0,.9); position:relative; overflow:hidden">
-        <div style="position:absolute; top:0; left:0; width:4px; height:100%; background:#CCFF00"></div>
-        <div style="text-align:center; margin-bottom:24px">
-          <div style="font-size:48px; line-height:1; margin-bottom:12px">🏋️</div>
-          <h1 style="margin:0; font-size:20px; font-weight:800; letter-spacing:-.02em">Welcome to Digital Pulse</h1>
-          <p style="margin:8px 0 0; font-size:16px; font-weight:700; color:#c4c9ac" dir="rtl">مرحباً بك في النبض الرقمي</p>
-        </div>
-        <p style="font-size:14px; line-height:1.7; color:#c4c9ac; text-align:center; margin:0 0 20px">
-          What's your gym or club name? This will appear on member receipts, WhatsApp messages, and reports.
-          <br /><span dir="rtl" style="color:#8b8f78">ما اسم الجيم أو النادي؟ سيظهر في إيصالات الأعضاء، رسائل الواتساب، والتقارير.</span>
-        </p>
-        <form id="gymNameForm" style="display:flex; flex-direction:column; gap:16px">
-          <input
-            id="gymNameInput"
-            type="text"
-            required
-            maxlength="60"
-            placeholder="e.g., Iron Paradise Gym / نادي آيرون باراديس"
-            style="
-              width:100%; padding:14px 16px; border-radius:12px;
-              background:#171717; border:1px solid #333; color:#CCFF00;
-              font-family:'Space Grotesk',sans-serif; font-size:16px; font-weight:600;
-              outline:none; transition:border-color .2s, box-shadow .2s;
-              box-sizing:border-box;
-            "
-            autocomplete="off"
-          />
-          <p id="gymNameMsg" style="font-size:13px; text-align:center; min-height:1.5em; color:#ff3366; margin:0"></p>
-          <button
-            type="submit"
-            style="
-              width:100%; padding:16px; border-radius:12px;
-              background:#CCFF00; color:#000; font-weight:800; font-size:15px;
-              text-transform:uppercase; letter-spacing:.08em; border:none;
-              cursor:pointer; transition:background .2s, transform .1s;
-              box-shadow:0 0 20px rgba(204,255,0,.5);
-            "
-          >
-            Save & Continue / حفظ ومتابعة
-          </button>
-        </form>
-        <p style="text-align:center; font-size:12px; color:#6b6f5a; margin:16px 0 0; line-height:1.6">
-          You can change this later in Settings / Profile.
-          <br /><span dir="rtl">يمكنك تغييره لاحقاً من الإعدادات / الحساب.</span>
-        </p>
-      </div>
-    `;
-    document.body.appendChild(modal);
-    document.body.style.overflow = 'hidden';
-
-    const input = modal.querySelector('#gymNameInput');
-    const msg = modal.querySelector('#gymNameMsg');
-    const form = modal.querySelector('#gymNameForm');
-
-    // Focus input
-    setTimeout(() => input?.focus(), 100);
-
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const name = input.value.trim();
-      if (!name) {
-        msg.textContent = 'Please enter a gym name / الرجاء إدخال اسم الجيم';
-        return;
-      }
-      if (name.length < 2) {
-        msg.textContent = 'Name too short / الاسم قصير جداً';
-        return;
-      }
-
-      // Save to localStorage
-      localStorage.setItem('dp_gym_name', name);
-
-      // Also save to Supabase user_metadata so it persists across devices
-      try {
-        await supabase.auth.updateUser({
-          data: { gym_name: name, gym_name_prompted: true }
-        });
-      } catch (err) {
-        console.warn('[gym-name] failed to save to user_metadata:', err?.message || err);
-      }
-
-      // Mark as prompted so we don't ask again
-      try {
-        await supabase.auth.updateUser({
-          data: { gym_name_prompted: true }
-        });
-      } catch {}
-
-      // Update UI immediately
-      applyGymName();
-      modal.remove();
-      document.body.style.overflow = '';
-      resolve();
-    });
-
-    // Prevent closing without entering name (for Google users)
-    // but allow Escape for non-Google users who might have skipped onboarding
-    document.addEventListener('keydown', function onEsc(e) {
-      if (e.key === 'Escape' && user.app_metadata?.provider !== 'google') {
-        modal.remove();
-        document.body.style.overflow = '';
-        document.removeEventListener('keydown', onEsc);
-        resolve();
-      }
-    });
-  });
+// The admin's shortcut to the control panel (which has its own sign-in).
+{
+  let me = {};
+  try { me = JSON.parse(localStorage.getItem("dp_current_user")) || {}; } catch { /* unreadable session */ }
+  const admin = document.getElementById("adminPanelBtn");
+  admin.classList.toggle("hidden", String(me.email).toLowerCase() !== appConfig.adminEmail.toLowerCase());
+  admin.addEventListener("click", () => { window.location.href = "admin.html"; });
 }
 
 // ---------- Helpers ----------
@@ -703,7 +475,7 @@ function ensureChart() {
   });
   return chartLoading;
 }
-function rerender() { show(currentTab, true); }
+function rerender() { show(currentTab, { keepScroll: true }); }
 
 store.subscribe("members", () => rerender());
 store.subscribe("devices", () => rerender());
@@ -713,11 +485,25 @@ store.subscribe("bills", () => rerender());
 store.subscribe("settings", () => { applySharedSettings(); rerender(); });
 document.addEventListener("langchange", rerender);
 
+const TITLES = {
+  dashboard: ["DASHBOARD", "الرئيسية"],
+  roster: ["MEMBER ROSTER", "قائمة الأعضاء"],
+  hardware: ["HARDWARE STATUS", "حالة الأجهزة"],
+  ledger: ["LEDGER", "المالية"],
+  statement: ["FINANCIAL STATEMENT", "القائمة المالية"],
+  sheet: ["FULL FINANCES", "المالية الكاملة"],
+  reports: ["MONTHLY REPORTS", "التقارير الشهرية"],
+  profile: ["PROFILE", "حسابي"],
+};
+
 // ---------- Router ----------
-function show(tab, keepScroll = false) {
+function show(tab, { keepScroll = false, fromHistory = false } = {}) {
   if (!keepScroll) window.scrollTo({ top: 0 });
   const prevTab = currentTab;
   currentTab = tab;
+  // Each page is a step in the browser's history: Back returns to the page
+  // before, and a refresh stays on the same one.
+  if (tab !== prevTab && !fromHistory) history.pushState({ from: prevTab }, "", `#/${tab}`);
   // Finance always opens on the CURRENT month (today) unless you are
   // already browsing inside it; chip filter / search / paging reset too
   if (tab === "statement" && prevTab !== "statement") Object.assign(stmt, { kind: "month", offset: 0, by: "source", open: new Set() });
@@ -729,24 +515,14 @@ function show(tab, keepScroll = false) {
     ledgerShown = 15;
   }
   destroyCharts();
-  const titles = {
-    dashboard: ["DASHBOARD", "الرئيسية"],
-    roster: ["MEMBER ROSTER", "قائمة الأعضاء"],
-    hardware: ["HARDWARE STATUS", "حالة الأجهزة"],
-    ledger: ["LEDGER", "المالية"],
-    statement: ["FINANCIAL STATEMENT", "القائمة المالية"],
-    sheet: ["FULL FINANCES", "المالية الكاملة"],
-    reports: ["MONTHLY REPORTS", "التقارير الشهرية"],
-    profile: ["PROFILE", "حسابي"],
-  };
   paintSection();
   $("#fab").classList.toggle("!hidden", ["profile", "reports", "statement", "sheet"].includes(tab));
-  $("#pageTitleEn").textContent = titles[tab][0];
-  $("#pageTitleAr").textContent = titles[tab][1];
+  $("#pageTitleEn").textContent = TITLES[tab][0];
+  $("#pageTitleAr").textContent = TITLES[tab][1];
 
   // Bottom nav (mobile) — active tab per design: filled pill + volt text
   document.querySelectorAll(".nav-tab").forEach((btn) => {
-    const active = btn.dataset.tab === tab;
+    const active = btn.dataset.tab === ({ statement: "ledger", reports: "ledger", sheet: "profile" }[tab] || tab);
     btn.classList.toggle("text-primary-fixed", active);
     btn.classList.toggle("bg-surface-container-highest", active);
     btn.classList.toggle("rounded-xl", active);
@@ -776,6 +552,29 @@ function show(tab, keepScroll = false) {
 }
 
 document.querySelectorAll(".nav-tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
+
+const tabFromAddress = () => { const t = location.hash.slice(2); return Object.hasOwn(TITLES, t) ? t : "dashboard"; };
+/** A page's own back arrow: a real step back when that is where the user came from. */
+function backTo(tab) { if (history.state?.from === tab) history.back(); else show(tab); }
+function closeTopModal() {
+  const x = [...document.querySelectorAll(".modal-backdrop [data-modal-x]")].pop();
+  x?.click();
+  return !!x;
+}
+window.addEventListener("popstate", () => {
+  const tab = tabFromAddress();
+  if (tab === currentTab) return;
+  if (closeTopModal()) { history.forward(); return; } // Back closes an open window first
+  show(tab, { fromHistory: true });
+});
+// Android's back button: the open window, then the page before, then out of the app.
+if (isNativeApp()) {
+  const native = window.Capacitor.Plugins?.App;
+  native?.addListener?.("backButton", ({ canGoBack }) => {
+    if (closeTopModal()) return;
+    if (canGoBack) history.back(); else native.exitApp();
+  });
+}
 
 // Sidebar nav built here (shared markup for all tabs)
 (function buildSidebar() {
@@ -849,7 +648,7 @@ async function deactivateLicense() {
     if (k.startsWith('sb-') && (k.includes('auth-token') || k.includes('code-verifier'))) localStorage.removeItem(k);
   });
   sessionStorage.clear();
-  window.location.href = 'login.html';
+  window.location.replace('login.html');
 }
 
 // ---------- FAB ----------
@@ -3230,7 +3029,7 @@ function viewStatement() {
 
   const go = (patch) => { Object.assign(stmt, patch); viewStatement(); };
   wireSectionBar(screen);
-  $("#stmtBack").onclick = () => show("ledger");
+  $("#stmtBack").onclick = () => backTo("ledger");
   wirePeriodBar(stmt, go);
   screen.querySelectorAll("[data-by]").forEach((b) => { b.onclick = () => go({ by: b.dataset.by, open: new Set() }); });
   screen.querySelectorAll("[data-line]").forEach((d) => {
@@ -3353,7 +3152,7 @@ function viewSheet() {
 
   const go = (patch) => { Object.assign(sheet, patch); viewSheet(); };
   wirePeriodBar(sheet, go);
-  $("#sheetBack").onclick = () => show("profile");
+  $("#sheetBack").onclick = () => backTo("profile");
   screen.querySelectorAll("[data-only]").forEach((b) => { b.onclick = () => go({ section: b.dataset.only }); });
   screen.querySelectorAll("[data-tx]").forEach((r) => { r.onclick = () => openTxModal(r.dataset.tx); });
   $("#sheetAdd").onclick = () => openTxModal(null, sheet.section ? { gender: sheet.section } : {});
@@ -3628,6 +3427,7 @@ function viewProfile() {
             <button class="text-primary text-sm font-label uppercase tracking-widest group-hover:underline">Sync</button>
           </div>
           <div class="h-px bg-outline-variant w-full"></div>
+          ${appConfig.googleClientId ? `
           <div class="flex items-center justify-between group cursor-pointer" id="secDriveBackup">
             <div>
               <p class="font-body text-sm font-medium text-on-surface uppercase tracking-wider">☁️ Google Drive Backup /<span class="font-arabic normal-case">نسخ Google Drive</span></p>
@@ -3635,7 +3435,7 @@ function viewProfile() {
             </div>
             <button class="text-primary text-sm font-label uppercase tracking-widest group-hover:underline">Configure</button>
           </div>
-          <div class="h-px bg-outline-variant w-full"></div>
+          <div class="h-px bg-outline-variant w-full"></div>` : ""}
           <div class="flex items-center justify-between group cursor-pointer" id="secCheckSync">
             <div>
               <p class="font-body text-sm font-medium text-on-surface uppercase tracking-wider">🔍 Verify Sync / <span class="font-arabic normal-case">تأكد من المزامنة</span></p>
@@ -3980,7 +3780,8 @@ function viewProfile() {
   $("#secChangePw").onclick = openChangePassword;
   $("#secRestore").onclick = () => $("#importFile").click();
   $("#secCloudSync").onclick = cloudSyncNow;
-  $("#secDriveBackup").onclick = configureDriveBackup;
+  // Without a Google client id "Connect" only opened a Google error page.
+  if ($("#secDriveBackup")) $("#secDriveBackup").onclick = configureDriveBackup;
   $("#secCheckSync").onclick = checkSyncNow;
   renderSyncBadge();
   $("#secExport").onclick = exportData;
@@ -4384,7 +4185,8 @@ function codesDbMode() {
 // ---------- Boot ----------
 const loadingOverlay = document.getElementById("loadingOverlay");
 if (loadingOverlay) loadingOverlay.remove();
-show("dashboard");
+currentTab = tabFromAddress();
+show(currentTab);
 
 // Branding + expiry bell notifications AFTER boot. syncExpiryNotifications()
 // writes to the store; the store's emit triggers rerender() above, which runs

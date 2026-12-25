@@ -1,8 +1,7 @@
 // ============================================================
 // login.js — Sign-in logic (email/password + Google OAuth)
 // ============================================================
-import { APP_BASE } from './config.js';
-import { computeAccess, READONLY } from './access.js';
+import { oauthReturnUrl } from './config.js';
 import { isNativeApp, startNativeGoogleOAuth, armNativeOAuthReturn } from './native-oauth.js';
 import { getDeviceId } from './license.js';
 import { accountSession, readSession, writeSession } from './session.js';
@@ -33,6 +32,7 @@ const returnUrl = RETURN_ALLOWED.includes(wantReturn) ? wantReturn : 'app.html';
    untouched — this only renders a notice above the form. */
 const REASON_NOTICES = {
   login_required: { ar: 'سجّل الدخول للمتابعة', en: 'Sign in to continue' },
+  password_changed: { ar: 'تغيّرت كلمة السر — ادخل بالكلمة الجديدة', en: 'Password changed — sign in with the new one' },
 };
 (function showReasonNotice() {
   const notice = REASON_NOTICES[urlParams.get('reason')];
@@ -92,53 +92,16 @@ async function setLoading(on) {
 }
 
 /* -------- Check if user already has an active session -------- */
-// No age limit: signing in needs the network, so expiring the session here
-// locked offline users out of their own data. access.js decides what an
-// account may do once inside.
+// Whoever is signed in goes to the app, whatever their subscription: an ended or
+// unopened account gets its explanation there. Stopping them here left a paying
+// customer in front of a login form while already signed in.
 function checkExistingSession() {
   // Sent here on purpose to sign in again: bouncing back would loop.
-  if (urlParams.has('reason')) return false;
-  const currentUser = readSession();
-  if (currentUser?.id) {
-    const subCheck = checkSubscription(currentUser);
-    if (subCheck.ok) { window.location.href = 'app.html'; return true; }
-    // Session exists but subscription expired — show clear message instead of silent fail
-    if (subCheck.access && subCheck.access.state === READONLY) {
-      // Don't auto-redirect, let user see the login form with a clear message
-      setMsg(subCheck.message || 'Subscription ended — contact us / انتهى الاشتراك — تواصل مع الإدارة', '#ff3366');
-    }
-  }
-  return false;
+  if (urlParams.has('reason') || !readSession()?.id) return false;
+  window.location.replace('app.html');
+  return true;
 }
 
-/* Single source of truth for "may this account use the app".
-   Delegates to access.js so the login page, the app and the store
-   can never disagree about whether a trial has lapsed. */
-function checkSubscription(user) {
-  if (!user) return { ok: false, reason: 'no_user' };
-  if (user.email === 'admin@gym.local' || user.email === 'ibrheamshady@gmail.com') return { ok: true, reason: 'admin' };
-  if (user.subscription === 'none' || !user.subscription) {
-    return { ok: false, reason: 'no_subscription', message: 'Your subscription has expired.' };
-  }
-  const a = computeAccess({ user });
-  if (a.state === 'full') return { ok: true, reason: a.reason, daysLeft: a.daysLeft };
-  return {
-    ok: false,
-    reason: a.reason,
-    access: a,
-    // Suspended ≠ expired (contract §1): an admin suspension gets its own
-    // message, it must never read as "your subscription ended".
-    message: a.reason === 'suspended'
-      ? 'Account suspended — contact your administrator / الحساب موقوف إدارياً — تواصل مع الإدارة'
-      : a.reason === 'trial_expired'
-      ? 'Free trial ended / انتهت الفترة المجانية'
-      : 'Subscription expired / انتهى الاشتراك',
-  };
-}
-
-/* A lapsed trial used to leave the user staring at a red line on the
-   form with nowhere to go. Open the gate instead: it explains what is
-   still available and gives them the activation-code button. */
 function storeUserSession(user) {
   // Phase B: session.js is the single writer/normaliser for dp_current_user
   // (and it keeps dp_user_email / dp_user_id in sync with it).
@@ -186,7 +149,7 @@ form.addEventListener('submit', async (e) => {
         const { installCodeLicence } = await import('./cloud-link.js');
         installCodeLicence(res.record, { login: true });
         setMsg('👋 Welcome back! / أهلاً بعودتك', '#CCFF00');
-        setTimeout(() => { window.location.href = 'app.html'; }, 600);
+        setTimeout(() => { window.location.replace('app.html'); }, 600);
         return;
       }
       const errors = {
@@ -256,7 +219,7 @@ async function doEmailPasswordLogin(email, password, returnUrl) {
       // same gym data as every other device (was: email logins never synced).
       storeUserSession(accountSession(supUser));
       try { const { linkCloudIdentity } = await import('./cloud-link.js'); await linkCloudIdentity(supabase); } catch {}
-      window.location.href = returnUrl;
+      window.location.replace(returnUrl);
       return;
     } catch (err) {
       if (err?.code === "over_request_timeout" || err?.code === "user_fetch_timeout") {
@@ -286,27 +249,11 @@ async function doEmailPasswordLogin(email, password, returnUrl) {
 }
 
 /* -------- Forgot password -------- */
-forgotLink.addEventListener('click', async (e) => {
-  e.preventDefault();
+// The link opens reset-password.html, which mails a code: it works from every
+// address the app runs on, unlike a mailed link. Only the typed address goes along.
+forgotLink.addEventListener('click', () => {
   const email = $('#email').value.trim();
-  if (!email) {
-    setMsg('Enter your email first / أدخل بريدك أولاً');
-    return;
-  }
-  try {
-    let supabase = null;
-    try { const { supabase: sb } = await import('./supabase-client.js'); supabase = sb; } catch { /* offline */ }
-    if (!supabase) throw new Error('offline');
-    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: `${APP_BASE}reset-password.html` });
-    if (error) throw error;
-    // Confirm AFTER the request actually went out, naming the user's own
-    // email so they know which inbox to check. The old line claimed "sent"
-    // before the request even left — a false success when offline.
-    setMsg(`✅ تم إرسال إيميل إلى بريدك (${email}) — تحقق من بريدك / Check your inbox`, '#CCFF00');
-  } catch (err) {
-    console.error(err);
-    setMsg('Could not send reset email — try again later / تعذر إرسال إيميل الاستعادة');
-  }
+  if (email.includes('@')) sessionStorage.setItem('dp_reset_email', email);
 });
 
 /* -------- Google OAuth -------- */
@@ -369,7 +316,7 @@ googleBtn.addEventListener('click', async () => {
   const OAUTH_TIMEOUT_MS = 15000;
   const oauthPromise = supabase.auth.signInWithOAuth({
     provider: 'google',
-    options: { prompt: 'select_account', redirectTo: `${APP_BASE}auth/callback.html?return=${encodeURIComponent(returnUrl)}` },
+    options: { prompt: 'select_account', redirectTo: oauthReturnUrl(returnUrl) },
   });
   
   try {
@@ -404,7 +351,7 @@ googleBtn.addEventListener('click', async () => {
 });
 
 /* -------- Auto-redirect if session exists -------- */
-if (checkExistingSession()) { /* auto-redirecting to app.html */ }
+checkExistingSession();
 
 // Native APK: arm the deep-link return path for Google OAuth (system
 // browser → com.digitalpulse.gym://auth/callback.html → auth/callback.html).
@@ -476,7 +423,7 @@ if (verifyLoginOtpBtn) {
       localStorage.setItem('dp_license_mode', 'online');
       localStorage.setItem('dp_cloud', '1');
       setMsg('✓ Welcome! / أهلاً بك', '#CCFF00');
-      setTimeout(() => { window.location.href = returnUrl; }, 800);
+      setTimeout(() => { window.location.replace(returnUrl); }, 800);
     } catch (err) {
       setMsg(`Invalid code — ${err?.message || 'try again'} / رمز خاطئ`);
       document.querySelectorAll('#otpField .otp-box').forEach((b) => { b.value = ''; });

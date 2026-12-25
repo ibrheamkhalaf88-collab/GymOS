@@ -33,8 +33,7 @@ test("login + signup: native branch opens the system browser, web keeps in-page 
     assert.match(src, /if \(isNativeApp\(\)\)/, `${name}.js has the native branch`);
     assert.match(src, /await startNativeGoogleOAuth\(/, `${name}.js starts the Custom Tab flow`);
     assert.match(src, /armNativeOAuthReturn\(\)/, `${name}.js arms the deep-link listener`);
-    // The web redirect may carry the allowlisted ?return= param after the path.
-    assert.match(src, /redirectTo: `\$\{APP_BASE\}auth\/callback\.html(\?[^`]*)?`/, `${name}.js keeps the web redirect`);
+    assert.match(src, /redirectTo: oauthReturnUrl\(returnUrl\)/, `${name}.js keeps the web redirect`);
   }
 });
 
@@ -92,4 +91,28 @@ test("callback page: hand-off uses an Android intent URL with the app package", 
 test("callback page: adopts a session forwarded from the browser (no PKCE verifier)", () => {
   assert.match(callback, /supabase\.auth\.setSession\(\{/);
   assert.match(callback, /refresh_token: hashTokens\(\)\.refresh_token/);
+});
+
+// Supabase sends people only to the GitHub address; a Google login started on any
+// other home of the app used to end on the old site's front page, signed out.
+test("Google login: every site returns through an allowed address and lands back on itself", async () => {
+  const { oauthReturnUrl } = await import("../js/config.js");
+  const relay = readFileSync(new URL("../auth/return.html", import.meta.url), "utf8").match(/<script>([\s\S]*?)<\/script>/)[1];
+  const land = (address, extra = "&code=abc") => {
+    const url = new URL(address + extra);
+    let to = "";
+    new Function("location", "URLSearchParams", relay)({ search: url.search, hash: url.hash, replace: (u) => { to = u; } }, URLSearchParams);
+    return to;
+  };
+  const github = "https://ibrheamkhalaf88-collab.github.io/GymOS/";
+  assert.equal(oauthReturnUrl("app.html", github), `${github}auth/callback.html?return=app.html`);
+  for (const base of ["https://digitalpulsegym.pages.dev/", "app://bundle/"]) {
+    const address = oauthReturnUrl("app.html", base);
+    assert.ok(address.startsWith(`${github}auth/return.html?`));
+    assert.equal(land(address), `${base}auth/callback.html?return=app.html&code=abc`);
+  }
+  assert.equal(land(`${github}auth/return.html?site=pages`, "&error=access_denied"), "https://digitalpulsegym.pages.dev/auth/callback.html?error=access_denied");
+  for (const site of ["https://evil.com", "//evil.com", "constructor", ""]) {
+    assert.equal(land(`${github}auth/return.html?site=${encodeURIComponent(site)}`), "../login.html", "never to an address from the URL");
+  }
 });

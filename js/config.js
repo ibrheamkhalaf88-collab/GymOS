@@ -7,6 +7,18 @@
 // يُحسب من موقع ملف config.js (js/config.js → الجذر)
 export const APP_BASE = new URL("../", import.meta.url).href;
 
+/** Where Google should send the user back to. Supabase returns people only to the
+ *  addresses on its allow list, and drops everyone else on the old site's home
+ *  page. The GitHub address is on that list, so every other home of the app goes
+ *  through auth/return.html there, which passes the answer on to `site`. */
+export function oauthReturnUrl(returnPage, base = APP_BASE) {
+  const back = `return=${encodeURIComponent(returnPage)}`;
+  const site = { "https://digitalpulsegym.pages.dev": "pages", "app://bundle": "desktop" }[base.replace(/\/$/, "")];
+  return site
+    ? `https://ibrheamkhalaf88-collab.github.io/GymOS/auth/return.html?site=${site}&${back}`
+    : `${base}auth/callback.html?${back}`;
+}
+
 // كشف بيئة التشغيل: إنتاج أم تطوير محلي
 const isProduction = (() => {
   const hostname = typeof window !== 'undefined' ? window.location.hostname : '';

@@ -14,7 +14,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 // Runs before anything else so no runtime error below can ever bypass login.
 const TOKEN = sessionStorage.getItem('dp_admin_token') || '';
 if (!TOKEN) {
-  window.location.href = 'admin-login.html';
+  window.location.replace('admin-login.html');
   throw new Error('no admin token');
 }
 
@@ -258,7 +258,7 @@ elements.adminEmailDisplay.textContent = appConfig.adminEmail || 'Admin';
 elements.adminLogoutBtn.addEventListener('click', () => {
   sessionStorage.removeItem('dp_admin_token');
   // dp_current_user is the gym account on this browser, not the admin's.
-  window.location.href = 'index.html';
+  window.location.replace(localStorage.getItem('dp_current_user') ? 'app.html' : 'index.html');
 });
 
 // Add user button
@@ -283,7 +283,7 @@ async function api(path, opts = {}) {
     // message is a refused action (e.g. suspending the admin account itself).
     if (data.error === 'FORBIDDEN' && !data.message) {
       sessionStorage.removeItem('dp_admin_token');
-      window.location.href = 'admin-login.html';
+      window.location.replace('admin-login.html');
     }
     const err = new Error(API_ERRORS[data.error] || data.message || data.error || `HTTP ${res.status}`);
     err.code = data.error || `HTTP ${res.status}`;
@@ -443,7 +443,7 @@ async function loadUsers(append = false) {
     if (request !== usersRequest) return;
     if (/(401|403|FORBIDDEN|UNAUTHORIZED)/i.test(err.code || err.message || '')) {
       sessionStorage.removeItem('dp_admin_token');
-      window.location.href = 'admin-login.html';
+      window.location.replace('admin-login.html');
       return;
     }
     if (append) { showToast('Could not load more users / تعذر تحميل المزيد', 'error'); return; }

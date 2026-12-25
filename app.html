@@ -2,6 +2,18 @@
 <html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8" />
+  <script>
+    // Nobody signed in (or signed out in another tab): the login page, not a
+    // locked app that says "account not activated".
+    (function () {
+      function check() {
+        if (!localStorage.getItem('dp_current_user') && !localStorage.getItem('dp_license')) location.replace('login.html');
+      }
+      check();
+      addEventListener('storage', check);
+      addEventListener('pageshow', check);
+    })();
+  </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Digital Pulse — App</title>
   <meta name="description" content="Digital Pulse - Gym Management System">

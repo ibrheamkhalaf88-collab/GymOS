@@ -1,7 +1,7 @@
 // Static guards for two entry-flow UX fixes:
 // 1) First-timers from the landing "ابدأ" button must land on the LOGIN page
 //    (sign in / create account / Google) — they don't have an activation code.
-// 2) The forgot-password click must confirm, naming the user's own email.
+// 2) Forgot password uses an emailed code, not a link tied to one address.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -14,8 +14,7 @@ test("onboarding: unlicensed finish goes to login, not the activation-code page"
   assert.doesNotMatch(onboarding, /"activate\.html"/);
 });
 
-test("login: forgot-password names the user's email in the confirmation", () => {
-  assert.match(login, /setMsg\(`✅ تم إرسال إيميل إلى بريدك \(\$\{email\}\)/);
-  // Node's assert has no notMatch here — negate manually.
-  assert.ok(!/'Reset link sent — check your inbox \/ تم إرسال رابط إعادة الضبط'/.test(login));
+test("login: forgot-password opens the emailed-code page, which works from every address", () => {
+  assert.match(readFileSync(new URL("../login.html", import.meta.url), "utf8"), /href="reset-password\.html" id="forgotLink"/);
+  assert.doesNotMatch(login, /resetPasswordForEmail/);
 });

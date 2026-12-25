@@ -187,6 +187,17 @@
       return true;
     }
 
+    // Every failure ends with a way back to the login page, never a dead end.
+    function offerLogin() {
+      document.querySelector('.animate-spin')?.parentNode.remove();
+      const link = document.createElement('a');
+      link.id = 'backToLogin';
+      link.href = '../login.html';
+      link.textContent = 'رجوع لتسجيل الدخول / Back to login';
+      link.style.cssText = 'display:block;padding:16px;border-radius:12px;background:#CCFF00;color:#000;font-weight:800;text-decoration:none;';
+      document.querySelector('.w-full.max-w-md').appendChild(link);
+    }
+
     // PKCE-only OAuth callback (Supabase JS v2 uses PKCE exclusively).
     // No implicit flow fallback — it caused double-handling and race conditions.
     async function handleCallback() {
@@ -199,13 +210,15 @@
 
       if (!supabase) {
         setStatus('Login failed', 'Supabase is not configured in this build.');
+        offerLogin();
         return;
       }
 
       if (error) {
         const msg = errorDescription || error;
-        setStatus('Login failed', 'Please try again. (' + msg + ')');
+        setStatus('Login failed', 'لم يكتمل الدخول، حاول مرة ثانية / Please try again. (' + msg + ')');
         console.error('OAuth callback error:', error, errorDescription);
+        offerLogin();
         return;
       }
 
@@ -266,14 +279,7 @@
         }
 
         setStatus('Login failed', 'Could not complete sign in. (' + detail + ') Please try again.');
-        // Offer a manual way back to login instead of trapping the user.
-        try {
-          const btn = document.createElement('button');
-          btn.textContent = 'Back to login / العودة لتسجيل الدخول';
-          btn.style.cssText = 'margin-top:16px;padding:10px 16px;border-radius:8px;border:1px solid #CCFF00;background:#111;color:#CCFF00;cursor:pointer;font-size:13px;';
-          btn.onclick = () => { window.location.replace(resolveReturnUrl().replace(/[^/]*$/, 'login.html')); };
-          document.querySelector('.w-full.max-w-md').appendChild(btn);
-        } catch {}
+        offerLogin();
         // Don't redirect on error — let user retry
       }
     }

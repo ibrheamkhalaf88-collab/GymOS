@@ -3,7 +3,7 @@
 // ============================================================
 import { supabase } from './supabase-client.js';
 
-import { APP_BASE, appConfig } from './config.js';
+import { appConfig, oauthReturnUrl } from './config.js';
 import { isNativeApp, startNativeGoogleOAuth, armNativeOAuthReturn } from './native-oauth.js';
 import { writeSession } from './session.js';
 import { store } from './store.js';
@@ -152,7 +152,7 @@ document.getElementById('verifyOtpBtn').addEventListener('click', async () => {
       writeSession(data.user);
       if (data.tokenHash) await supabase.auth.verifyOtp({ token_hash: data.tokenHash, type: 'magiclink' }).catch(() => {});
       setMsg('✓ تم إنشاء حسابك — تواصل مع الإدارة لتفعيله / Account created', '#CCFF00');
-      setTimeout(() => { window.location.href = 'app.html'; }, 1200);
+      setTimeout(() => { window.location.replace('app.html'); }, 1200);
       return;
     }
     if (!res.ok) throw Object.assign(new Error(data.message || data.error || 'Verification failed'), { code: data.error });
@@ -170,7 +170,7 @@ document.getElementById('verifyOtpBtn').addEventListener('click', async () => {
     // dp_current_user is written ONLY via writeSession() (INV5). Already called above.
 
     setMsg('✓ Verified — welcome! / تم التحقق — أهلاً بك', '#CCFF00');
-    setTimeout(() => { window.location.href = 'app.html'; }, 1200);
+    setTimeout(() => { window.location.replace('app.html'); }, 1200);
   } catch (err) {
     setMsg(err?.code === 'INVALID_CODE'
       ? 'Wrong or expired code / الرمز خاطئ أو منتهي — حاول مرة ثانية'
@@ -266,7 +266,7 @@ googleBtn.addEventListener('click', async () => {
     provider: 'google',
     options: {
       prompt: 'select_account',
-      redirectTo: `${APP_BASE}auth/callback.html?return=${encodeURIComponent(returnUrl)}`,
+      redirectTo: oauthReturnUrl(returnUrl),
     },
   });
   if (error) {

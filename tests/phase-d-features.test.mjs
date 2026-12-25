@@ -20,14 +20,17 @@ const driveCallback = read("auth/drive-callback.html");
 const ciYml = read(".github/workflows/ci.yml");
 const buildApkYml = read(".github/workflows/build-apk.yml");
 
-test("app.js: promptGymName saves gym_name to localStorage", () => {
-  assert.match(appJs, /localStorage\.setItem\('dp_gym_name', name\)/);
-});
-
-test("app.js: promptGymName calls supabase.auth.updateUser with gym_name", () => {
-  assert.match(appJs, /supabase\.auth\.updateUser/);
-  assert.match(appJs, /gym_name: name/);
-  assert.match(appJs, /gym_name_prompted: true/);
+test("app.html: a signed-out visitor goes to the login page before the app loads", () => {
+  const html = readFileSync(new URL("../app.html", import.meta.url), "utf8");
+  const gate = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const open = (saved) => {
+    let to = null;
+    new Function("localStorage", "location", "addEventListener", gate)({ getItem: (k) => saved[k] ?? null }, { replace: (u) => { to = u; } }, () => {});
+    return to;
+  };
+  assert.equal(open({}), "login.html");
+  assert.equal(open({ dp_current_user: "{}" }), null);
+  assert.equal(open({ dp_license: "{}" }), null, "an older licence without a session still opens");
 });
 
 test("app.js: initAuth syncs gym_name from user_metadata to localStorage on new device login", () => {
@@ -136,7 +139,7 @@ test("version consistency: package.json, config.js, build.gradle and sw.js all s
   assert.match(gradle, /versionCode 32/);
   // Cache name must move with the release or the service worker keeps serving
   // the previous (possibly broken) js/app.js forever.
-  assert.match(sw, /dp-cache-v41/);
+  assert.match(sw, /dp-cache-v42/);
 });
 
 test("index.html: APK download button uses correct GitHub releases download URL", () => {

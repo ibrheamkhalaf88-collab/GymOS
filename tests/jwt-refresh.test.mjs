@@ -121,5 +121,5 @@ test("app.js: no raw dp_jwt reads; admin panel 401/403 routes to admin-login.htm
   assert.match(app, /import \{ clearJwt, getJwt \} from "\.\/db\.js"/);
   // stale/dead admin token → drop it and go back to the admin login screen
   assert.match(adminPanel, /\/\(401\|403\|FORBIDDEN\|UNAUTHORIZED\)\/i/);
-  assert.match(adminPanel, /sessionStorage\.removeItem\('dp_admin_token'\);\s*window\.location\.href = 'admin-login\.html'/);
+  assert.match(adminPanel, /sessionStorage\.removeItem\('dp_admin_token'\);\s*window\.location\.replace\('admin-login\.html'\)/);
 });
